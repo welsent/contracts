@@ -1,0 +1,28 @@
+[package]
+name = "welsent_escrow"
+version = "0.1.0"
+description = "Welsent acquiring escrow on Solana: invoice payments held in per-payment receivers until released or refunded"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "welsent_escrow"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+# Builds the program under another program id (see declare_id! in src/lib.rs): a separate deployment of the same code.
+prd = []
+# Mainnet-beta: admin signatures commit to cluster id 101 instead of 103 (devnet), as in the wallet program.
+mainnet = []
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+
+[dependencies]
+anchor-lang = { version = "1.0.2", features = ["init-if-needed"] }
+anchor-spl = { version = "1.0.2", default-features = false, features = ["token", "associated_token"] }
+solana-keccak-hasher = { version = "3", features = ["sha3"] }
+solana-sha256-hasher = "3.1.0"
+solana-instructions-sysvar = "3.0.1"

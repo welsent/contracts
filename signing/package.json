@@ -1,0 +1,81 @@
+{
+  "name": "@welsent/signing",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "What Welsent's contracts verify, encoded off chain: mandates, recovery and root-operation challenges, TRON, Solana and TON messages, server signer and access backup proofs. Pure functions (data \u2192 bytes), no network, storage or keys.",
+  "exports": {
+    "./encoding": {
+      "types": "./dist/encoding.d.ts",
+      "import": "./dist/encoding.js"
+    },
+    "./memo": {
+      "types": "./dist/memo.d.ts",
+      "import": "./dist/memo.js"
+    },
+    "./mandate": {
+      "types": "./dist/mandate.d.ts",
+      "import": "./dist/mandate.js"
+    },
+    "./recovery": {
+      "types": "./dist/recovery.d.ts",
+      "import": "./dist/recovery.js"
+    },
+    "./root-operation": {
+      "types": "./dist/root-operation.d.ts",
+      "import": "./dist/root-operation.js"
+    },
+    "./tron": {
+      "types": "./dist/tron.d.ts",
+      "import": "./dist/tron.js"
+    },
+    "./ton": {
+      "types": "./dist/ton.d.ts",
+      "import": "./dist/ton.js"
+    },
+    "./solana": {
+      "types": "./dist/solana.d.ts",
+      "import": "./dist/solana.js"
+    },
+    "./server-signer": {
+      "types": "./dist/server-signer.d.ts",
+      "import": "./dist/server-signer.js"
+    },
+    "./access-backup": {
+      "types": "./dist/access-backup.d.ts",
+      "import": "./dist/access-backup.js"
+    },
+    "./ton-escrow": {
+      "types": "./dist/ton-escrow.d.ts",
+      "import": "./dist/ton-escrow.js"
+    },
+    "./ton-executors": {
+      "types": "./dist/ton-executors.d.ts",
+      "import": "./dist/ton-executors.js"
+    },
+    "./solana-escrow": {
+      "types": "./dist/solana-escrow.d.ts",
+      "import": "./dist/solana-escrow.js"
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@noble/curves": "1.9.1",
+    "@noble/hashes": "1.8.0",
+    "@solana/web3.js": "1.98.4",
+    "@ton/core": "0.63.1",
+    "@zerodev/webauthn-key": "5.5.0",
+    "buffer": "6",
+    "viem": "2.57.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  }
+}

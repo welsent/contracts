@@ -1,0 +1,188 @@
+[
+  {
+    "label": "executor",
+    "slot": 0,
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "rootX",
+    "slot": 1,
+    "offset": 0,
+    "type": "bytes32"
+  },
+  {
+    "label": "rootY",
+    "slot": 2,
+    "offset": 0,
+    "type": "bytes32"
+  },
+  {
+    "label": "rootNonce",
+    "slot": 3,
+    "offset": 0,
+    "type": "uint256"
+  },
+  {
+    "label": "signerEpoch",
+    "slot": 4,
+    "offset": 0,
+    "type": "uint256"
+  },
+  {
+    "label": "signerEpochOf",
+    "slot": 5,
+    "offset": 0,
+    "type": "mapping(bytes32 => uint256)[uint256]"
+  },
+  {
+    "label": "used",
+    "slot": 6,
+    "offset": 0,
+    "type": "mapping(bytes32 => bool)[bool]"
+  },
+  {
+    "label": "recoveryThreshold",
+    "slot": 7,
+    "offset": 0,
+    "type": "uint8"
+  },
+  {
+    "label": "recoveryEpoch",
+    "slot": 8,
+    "offset": 0,
+    "type": "uint256"
+  },
+  {
+    "label": "recoveryKeyEpoch",
+    "slot": 9,
+    "offset": 0,
+    "type": "mapping(bytes32 => uint256)[uint256]"
+  },
+  {
+    "label": "pendingRecovery",
+    "slot": 10,
+    "offset": 0,
+    "type": "struct WelsentWallet.Pending{requestId:bytes32@0+0,newX:bytes32@1+0,newY:bytes32@2+0,readyAt:uint48@3+0}"
+  },
+  {
+    "label": "requestUsed",
+    "slot": 14,
+    "offset": 0,
+    "type": "mapping(bytes32 => bool)[bool]"
+  },
+  {
+    "label": "recoveryScopeModule",
+    "slot": 15,
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "recoveryScopeAccount",
+    "slot": 16,
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "scheduleEpoch",
+    "slot": 17,
+    "offset": 0,
+    "type": "uint256"
+  },
+  {
+    "label": "scheduledOf",
+    "slot": 18,
+    "offset": 0,
+    "type": "mapping(bytes32 => struct WelsentWallet.Scheduled)[struct WelsentWallet.Scheduled{readyAt:uint48@0+0,epoch:uint208@0+6}]"
+  },
+  {
+    "label": "treasury",
+    "slot": 19,
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "knownRecipient",
+    "slot": 20,
+    "offset": 0,
+    "type": "mapping(address => bool)[bool]"
+  },
+  {
+    "label": "knownOnly",
+    "slot": 21,
+    "offset": 0,
+    "type": "mapping(bytes32 => bool)[bool]"
+  },
+  {
+    "label": "rootDelaySet",
+    "slot": 22,
+    "offset": 0,
+    "type": "bool"
+  },
+  {
+    "label": "customRootDelay",
+    "slot": 22,
+    "offset": 1,
+    "type": "uint48"
+  },
+  {
+    "label": "usedBits",
+    "slot": 23,
+    "offset": 0,
+    "type": "mapping(uint256 => uint256)[uint256]"
+  },
+  {
+    "label": "reserved",
+    "slot": 24,
+    "offset": 0,
+    "type": "mapping(address => uint256)[uint256]"
+  },
+  {
+    "label": "reservedTokens",
+    "slot": 25,
+    "offset": 0,
+    "type": "address[][address]"
+  },
+  {
+    "label": "reserveListed",
+    "slot": 26,
+    "offset": 0,
+    "type": "mapping(address => bool)[bool]"
+  },
+  {
+    "label": "rootKey",
+    "slot": 27,
+    "offset": 0,
+    "type": "bytes32"
+  },
+  {
+    "label": "safeAddress",
+    "slot": 28,
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "safeProposal",
+    "slot": 29,
+    "offset": 0,
+    "type": "struct WelsentWallet.SafeProposal{safe:address@0+0,readyAt:uint48@0+20,epoch:uint208@1+0}"
+  },
+  {
+    "label": "backupExecutor",
+    "slot": 31,
+    "offset": 0,
+    "type": "address"
+  },
+  {
+    "label": "primaryRevoked",
+    "slot": 31,
+    "offset": 20,
+    "type": "bool"
+  },
+  {
+    "label": "executors",
+    "slot": 32,
+    "offset": 0,
+    "type": "address"
+  }
+]

@@ -1,0 +1,25 @@
+{
+  "name": "@welsent/smart-contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Welsent's contracts: tests of the TON (sandbox emulator) and Solana (LiteSVM) ones against @welsent/signing, and their deploy scripts (deploy/; EVM \u2014 forge script). The Solidity tests run with Foundry (forge test).",
+  "scripts": {
+    "test": "node scripts/test.mjs"
+  },
+  "devDependencies": {
+    "@solana/kit": "8.4.0",
+    "@solana/web3.js": "1.98.4",
+    "@ton/core": "0.63.1",
+    "@ton/crypto": "3.3.0",
+    "@ton/sandbox": "0.45.0",
+    "@ton/tolk-js": "1.4.2",
+    "@ton/ton": "16.3.0",
+    "@welsent/signing": "workspace:*",
+    "litesvm": "1.4.1",
+    "tronweb": "6.5.1",
+    "tsx": "4.23.15",
+    "viem": "2.57.0"
+  },
+  "packageManager": "pnpm@10.15.1"
+}

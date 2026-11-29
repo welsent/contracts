@@ -1,0 +1,90 @@
+name: CI
+
+# The contracts and the encodings that build their transactions (signing/). Runs on pull requests and by hand
+# (Actions → CI → Run workflow) — not on every push: the Solana build and the fork tests are long.
+#  - solidity — Foundry unit tests and fork tests against the real Kernel v3.1 / EntryPoint v0.7 on Base Sepolia
+#    (repository secret BASE_SEPOLIA_RPC_URL), then the storage layout of the upgradeable contracts;
+#  - solana-ton — @welsent/signing built and type-checked, the Solana programs built in the official Anchor image and
+#    tested in LiteSVM, the TON contracts tested in the @ton/sandbox emulator, every transaction built by @welsent/signing;
+#  - analysis — Slither on the Solidity sources, clippy on the Solana programs, forge coverage: reports, they do not fail
+#    the run.
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  solidity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.3
+      - name: forge test
+        env:
+          BASE_SEPOLIA_RPC_URL: ${{ secrets.BASE_SEPOLIA_RPC_URL }}
+        run: |
+          # A secret pasted with spaces, a newline or quotes around it still works; anything but an http(s) URL is refused.
+          BASE_SEPOLIA_RPC_URL="$(printf '%s' "$BASE_SEPOLIA_RPC_URL" | tr -d '[:space:]"'"'"'')"
+          case "$BASE_SEPOLIA_RPC_URL" in
+            http://*|https://*) ;;
+            "") echo "::error::Repository secret BASE_SEPOLIA_RPC_URL is missing: the fork tests need a Base Sepolia RPC"; exit 1 ;;
+            *) echo "::error::Repository secret BASE_SEPOLIA_RPC_URL must be a full URL starting with https://"; exit 1 ;;
+          esac
+          export BASE_SEPOLIA_RPC_URL
+          forge test -j 2
+      - name: Storage layout of upgradeable contracts
+        run: node scripts/check-storage-layout.mjs
+
+  solana-ton:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @welsent/signing build
+      - run: pnpm --filter @welsent/signing typecheck
+      # The programs at their declared ids, in the image the deployments are built with.
+      - name: Build the Solana programs
+        run: solana/build.sh
+      - name: Contract tests (TON sandbox, Solana LiteSVM)
+        env:
+          SOLANA_TESTS: required
+        run: pnpm test
+
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.8.3
+      - name: Slither
+        uses: crytic/slither-action@v0.4.1
+        with:
+          target: .
+          fail-on: none
+          slither-args: --filter-paths "lib/|test/|script/"
+      - name: clippy (Solana programs)
+        run: |
+          docker run --rm --platform linux/amd64 -v "$PWD/solana":/work -w /work solanafoundation/anchor:v1.0.2 \
+            bash -lc "rustup component add clippy >/dev/null 2>&1 || true; cargo clippy --all-targets" || true
+      - name: forge coverage
+        env:
+          BASE_SEPOLIA_RPC_URL: ${{ secrets.BASE_SEPOLIA_RPC_URL }}
+        run: forge coverage --report summary -j 2 || true

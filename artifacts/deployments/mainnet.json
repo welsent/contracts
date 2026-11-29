@@ -1,0 +1,57 @@
+{
+  "$comment": "Welsent's contracts on mainnet (deployed 2026-11-28 from tag mainnet-v1; sources unchanged since b06e400). Read on chain 2026-11-29: EVM verified on the explorers, TRON and TON by scripts/reproduce-mainnet.ts. Only Welsent's contracts; tokens and keys are not here.",
+  "deployedAt": "2026-11-28",
+  "evm": {
+    "$comment": "The same address on every chain (CREATE2). Kernel v3.1 accounts, EntryPoint v0.7.",
+    "chains": [
+      { "name": "Base", "chainId": 8453 },
+      { "name": "Arbitrum One", "chainId": 42161 },
+      { "name": "BNB Smart Chain", "chainId": 56 },
+      { "name": "Polygon", "chainId": 137 }
+    ],
+    "contracts": {
+      "WelsentMandateValidator": "0x71A81C7e0D8BB96fB0436aa50346458249053042",
+      "WelsentMandatePayer": "0x718aD734688BC012b69AAb52652Ca1B848de1F9e",
+      "WelsentRootValidator": "0x268117a0D87BBF16072435eB0236552e2C75a6CA",
+      "WelsentRecoveryModule": "0xCeDc3E6CF28f529ad10E47D89be1a27322E792f3",
+      "WelsentExecutors": "0x6F13F613c05485672C663d5eE498e30bB6dD8Cc0",
+      "WelsentAcquiringEscrow": "0x5721661410f1662b434cE23874345D6562b00530",
+      "WelsentAcquiringReceiver": "0xB41468A63B49D1552d79F43B7657197B1018736F",
+      "WelsentRegistry": "0x925247aa2d0CdCA18474Be9C92CBe0454dD37E4b",
+      "WelsentAllowances": "0x2299706Ae1d0A43Ce12e93fcb02B5356E8dFc1b1",
+      "WelsentPaymasterProxy": "0xA422e35e9Bd7341DD14A31a3df6BB505E7cF3A82",
+      "WelsentPaymaster": "0x31C727fb59F320A2C491ea73C6B8143a88577CE8"
+    },
+    "baseOnly": {
+      "WelsentAccessKeyBackup": "0xd95209005494daB4B9B002501E9c11A2C892F986"
+    }
+  },
+  "tron": {
+    "chainId": 728126428,
+    "contracts": {
+      "WelsentWalletFactory": "TT6bMjUjagcy8H5zfmqZ5BqQpYy79Zfdcu",
+      "WelsentWallet": "TG9u8nMFkFxzfN4XpYj5WWH1UiJvRSkqRw",
+      "WelsentExecutors": "TWyCPhS3QCpwkQEhgruCC1rCT68cbKiwLd",
+      "WelsentAcquiringEscrow": "TNkgWiDR1urXLvKmDbteiiypyhxyYReauJ",
+      "WelsentRegistry": "TSvDuqyzFC88HdYSYWD3CGBovR3XQxoivz",
+      "WelsentAllowances": "TXDgBjYBNFAAdxuiCz2SCcTW3n4cGHMfRt"
+    },
+    "wallet": {
+      "version": 14,
+      "initCodeHash": "0x1bf66d0b76412b0cbc8c984079310f53b9179d89939abd64fab1d005ed17a558"
+    }
+  },
+  "ton": {
+    "globalId": -239,
+    "contracts": {
+      "welsent_registry": { "address": "EQAAtnMCIE009E3aot1nO6AKvrXvJ9VFZTm7m5xNiC8UrJRw", "codeHash": "101749aeee612df080a8a141da65e08433454482e488678d35d45300a7690ced" },
+      "welsent_executors": { "address": "EQAOb3YPoOV5lq_rtzR7uGoxc8LpNb84kOBzO0JEqkXRP0Is", "codeHash": "5ea29e0383f63fcdb626659b39b7f13bc70a589df3feec949b7f81ad6237067d" },
+      "welsent_escrow": { "address": "EQBFevjVA1VoUJpRYZvbbnoF7nmTZZCFNnV0PfPbIpHXE-ZA", "codeHash": "33fdee83938098c1fdb4797e1bdf48c4dd71fc9c4bd6bea9469382b64b68c907" }
+    },
+    "wallet": {
+      "$comment": "No factory: each wallet is deployed with this code (artifacts/ton/welsent_wallet-v14.json).",
+      "version": 14,
+      "codeHash": "81fda4f2e99bf5097e1ba20a190940a6bdf397a2193ee5eb9d7b4062c89ce854"
+    }
+  }
+}

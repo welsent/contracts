@@ -1,0 +1,23 @@
+{
+  "name": "@welsent/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Welsent's contracts as built: TON code of every version (ton/, BoC + hash), the mainnet addresses (deployments/mainnet.json), and, filled by scripts/pack.mjs for a release, the EVM/TRON ABIs and bytecode (abi/), the Solana programs and their ids (solana/), the commit (COMMIT).",
+  "exports": {
+    "./ton/*": "./ton/*",
+    "./abi/*": "./abi/*",
+    "./solana/*": "./solana/*",
+    "./COMMIT": "./COMMIT",
+    "./deployments/*": "./deployments/*"
+  },
+  "files": [
+    "ton",
+    "deployments",
+    "abi",
+    "solana",
+    "COMMIT",
+    "README.md"
+  ]
+}
