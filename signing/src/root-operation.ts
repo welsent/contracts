@@ -230,8 +230,12 @@ export function mandateValidatorHasOwnerDelay(mandateValidator: Hex): boolean {
  */
 export function previousMandateValidators(mandateValidator: Hex): Hex[] {
   const environment = mandateValidatorEnvironment(mandateValidator);
+  // Older rows only (the table is newest first): a newer module listed before an environment switches to it (v13 rows
+  // land before `prd` moves) is not a module its accounts were built on.
+  const index = ROOT_VALIDATOR_OF.findIndex((entry) => entry.mandateValidator.toLowerCase() === mandateValidator.toLowerCase());
   return ROOT_VALIDATOR_OF
-    .filter((entry) => entry.environment === environment && entry.mandateValidator.toLowerCase() !== mandateValidator.toLowerCase())
+    .slice(index + 1)
+    .filter((entry) => entry.environment === environment)
     .map((entry) => entry.mandateValidator);
 }
 
