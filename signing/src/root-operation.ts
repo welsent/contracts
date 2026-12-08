@@ -37,11 +37,18 @@ export type SignerChange = { action: 'ADD' | 'ADD_KNOWN_ONLY'; x: Hex; y: Hex } 
  * `knownOnly` known-only signers; `ownerDelay` the owner's delay (`setDelay`, `delayOf`) and moves to a registry-approved
  * version at once (`upgradeCallData`); `feeAllowance` the fee cap's per-token allowance; `backupExecutor` /
  * `executorsRegistry` where the account's executor comes from; `recoveryAboveRoot`; `welsentPaymaster`; `knownChange`
- * known recipients added and forgotten without a transfer. A deployment moving to a newer module moves the accounts
+ * known recipients added and forgotten without a transfer; `executorApproval` a due plan or a gas-free root signature
+ * through Pimlico's verifying mode with the executor's approval (`withExecutorApproval`). A deployment moving to a newer module moves the accounts
  * built on an earlier one of its set to the new address (`previousMandateValidators`); the earlier rows stay here so
  * those accounts can still be operated.
  */
-const ROOT_VALIDATOR_OF: ReadonlyArray<{ mandateValidator: Hex; rootValidator: Hex; recoveryModule?: Hex; feeAllowance?: boolean; backupExecutor?: boolean; executorsRegistry?: boolean; recoveryAboveRoot?: boolean; welsentPaymaster?: boolean; knownChange?: boolean; selfPaid?: boolean; v3: boolean; knownOnly: boolean; ownerDelay: boolean; environment: 'TESTNET' | 'MAINNET' }> = [
+const ROOT_VALIDATOR_OF: ReadonlyArray<{ mandateValidator: Hex; rootValidator: Hex; recoveryModule?: Hex; feeAllowance?: boolean; backupExecutor?: boolean; executorsRegistry?: boolean; recoveryAboveRoot?: boolean; welsentPaymaster?: boolean; knownChange?: boolean; selfPaid?: boolean; executorApproval?: boolean; v3: boolean; knownOnly: boolean; ownerDelay: boolean; environment: 'TESTNET' | 'MAINNET' }> = [
+  // v13 (2026-12-08): a due plan and a gas-free root signature also through Pimlico's verifying mode, with the executor's
+  // approval of the userOpHash (`withExecutorApproval`) — Welsent's paymaster unstaked must not stop them (R3-17); salts
+  // mandate-validator.v13, recovery-module.v15, root-validator.v13 (VERSION 13). Addresses computed by
+  // script/WelsentAddresses.s.sol before the deploy (the mainnet's with its executors registry and paymaster).
+  { mandateValidator: '0x93469bB1aF83F0Dbf5e38583E195f9B82447b55f', rootValidator: '0xA098A42e1DA613e6e0c7e98b14b773f34f1FcA39', recoveryModule: '0x5d1459303cc61aA10D33a17e7Ab17211Ef00A165', feeAllowance: true, executorsRegistry: true, recoveryAboveRoot: true, welsentPaymaster: true, knownChange: true, selfPaid: true, executorApproval: true, v3: true, knownOnly: true, ownerDelay: true, environment: 'MAINNET' },
+  { mandateValidator: '0x18651c4090586084D1F48593cFB9E10e49c86236', rootValidator: '0xed2a9191BD988a80c761A1bdbBBBEf284C17598b', recoveryModule: '0xDaC8Bf692c24026Eb91d3dcBcc50e83FDfEdD91f', feeAllowance: true, executorsRegistry: true, recoveryAboveRoot: true, welsentPaymaster: true, knownChange: true, selfPaid: true, executorApproval: true, v3: true, knownOnly: true, ownerDelay: true, environment: 'TESTNET' },
   // v12 on mainnet (deployed 2026-11-28 on Base, Arbitrum One, BNB Chain and Polygon at the same addresses): mainnet's
   // signing origin (https://sign.welsent.com), allowances, executors registry and paymaster, 24-hour delays.
   { mandateValidator: '0x71A81C7e0D8BB96fB0436aa50346458249053042', rootValidator: '0x268117a0D87BBF16072435eB0236552e2C75a6CA', recoveryModule: '0xCeDc3E6CF28f529ad10E47D89be1a27322E792f3', feeAllowance: true, executorsRegistry: true, recoveryAboveRoot: true, welsentPaymaster: true, knownChange: true, selfPaid: true, v3: true, knownOnly: true, ownerDelay: true, environment: 'MAINNET' },
@@ -140,10 +147,6 @@ export function mandateValidatorTakesExecutorsRegistry(mandateValidator: Hex): b
 }
 
 /**
- * Whether this `MandateValidator` (and its RootValidator) takes Welsent's own verifying paymaster beside Pimlico's
- * (`isPaymaster` of both; v9 and later); an earlier module is sponsored by Pimlico's alone.
- */
-/**
  * Whether this `RootValidator` takes an operation the account pays itself only in the self-paid form
  * (`encodeSelfPaidRootSignature`, R3-8; the version after v11, `selfPaid` in the table); an earlier one takes the plain
  * form (`encodeRootSignature`) and refuses the self-paid one.
@@ -152,8 +155,44 @@ export function rootValidatorTakesSelfPaid(rootValidator: Hex): boolean {
   return ROOT_VALIDATOR_OF.find((candidate) => candidate.rootValidator.toLowerCase() === rootValidator.toLowerCase())?.selfPaid === true;
 }
 
+/**
+ * Whether this `MandateValidator` (and its RootValidator) takes Welsent's own verifying paymaster beside Pimlico's
+ * (`isPaymaster` of both; v9 and later); an earlier module is sponsored by Pimlico's alone.
+ */
 export function mandateValidatorTakesWelsentPaymaster(mandateValidator: Hex): boolean {
   return ROOT_VALIDATOR_OF.find((candidate) => candidate.mandateValidator.toLowerCase() === mandateValidator.toLowerCase())?.welsentPaymaster === true;
+}
+
+/**
+ * Whether this `MandateValidator`'s RootValidator runs a due plan and a gas-free root signature through Pimlico's
+ * verifying mode with the executor's approval (v13, `executorApproval` in the table); an earlier one only through
+ * Welsent's own paymaster.
+ */
+export function mandateValidatorTakesExecutorApproval(mandateValidator: Hex): boolean {
+  return ROOT_VALIDATOR_OF.find((candidate) => candidate.mandateValidator.toLowerCase() === mandateValidator.toLowerCase())?.executorApproval === true;
+}
+
+/** `WelsentRootValidator.EXECUTOR_SPONSORED_TYPEHASH`. */
+export const EXECUTOR_SPONSORED_TYPEHASH = keccak256(toHex('WelsentSponsoredRootOperation(address validator,bytes32 userOpHash)'));
+
+/**
+ * What the account's executor signs (EIP-191, `signMessage({ raw })`) to approve a root operation Pimlico sponsors:
+ * `WelsentRootValidator.executorSponsoredDigest(userOpHash)` (v13).
+ */
+export function executorSponsoredDigest(rootValidator: Hex, userOpHash: Hex): Hex {
+  return keccak256(encodeAbiParameters(parseAbiParameters('bytes32, address, bytes32'), [EXECUTOR_SPONSORED_TYPEHASH, rootValidator, userOpHash]));
+}
+
+/** A stand-in for the executor's approval while the gas is estimated (its check costs the same; it fails). */
+export const EXECUTOR_APPROVAL_STUB: Hex = `0x${'ff'.repeat(64)}1b`;
+
+/**
+ * `0x03 ‖ approval (65 bytes) ‖ rest` — the signature of a root operation with the executor's approval; `rest` is empty
+ * for a due plan, else the owner's signature (gas-free `0x01 ‖ …` or the userOpHash form).
+ */
+export function withExecutorApproval(approval: Hex, rest: Hex = '0x'): Hex {
+  if ((approval.length - 2) / 2 !== 65) throw new Error('The executor approval is a 65-byte signature');
+  return concatHex(['0x03', approval, rest]);
 }
 
 /**
