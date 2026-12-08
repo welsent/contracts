@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Base64} from "solady/utils/Base64.sol";
 import {SignatureCheckerLib} from "solady/utils/SignatureCheckerLib.sol";
+import {WebAuthn} from "solady/utils/WebAuthn.sol";
+import {WelsentAdmins} from "../src/WelsentAdmins.sol";
 import {WelsentMandateValidator, PackedUserOperation} from "../src/WelsentMandateValidator.sol";
 import {RecoveryExecution, WelsentRecoveryModule} from "../src/WelsentRecoveryModule.sol";
 import {WelsentRootValidator} from "../src/WelsentRootValidator.sol";
@@ -328,6 +330,103 @@ contract RootValidatorTest is KernelFixture {
         orphan.paymasterAndData = _pimlico(0);
         orphan.signature = _approved(orphan, executorKey, "");
         _refused(orphan);
+    }
+
+    /// The owner's own root signature of `op` (over its userOpHash, which the signature itself is not part of).
+    function _ownerSignature(PackedUserOperation memory op, uint256 key) internal returns (bytes memory) {
+        (bytes memory authenticatorData, string memory clientDataJSON, bytes32 r, bytes32 s) = _assertion(key, ENTRY_POINT.getUserOpHash(op));
+        return abi.encode(bytes(""), abi.encode(authenticatorData, clientDataJSON, uint256(1), uint256(r), uint256(s), false));
+    }
+
+    function _reverted(PackedUserOperation memory op) internal {
+        PackedUserOperation[] memory ops = new PackedUserOperation[](1);
+        ops[0] = op;
+        vm.expectRevert();
+        ENTRY_POINT.handleOps(ops, payable(address(0xB0B)));
+    }
+
+    /// v13 edges (review 2026-12-08): the approval in front of the owner's own signature; Welsent's paymaster not reading
+    /// it; Pimlico's mode byte read exactly; an approval bound to this validator and to the account's current executor.
+    function test_theExecutorApprovalEdges() public {
+        // The owner's own operation through Pimlico: the approval fixes its gas, the owner's signature still decides.
+        bytes memory later = _transferCallData(1e6);
+        PackedUserOperation memory owned = _op(_scheduleCall(later));
+        owned.paymasterAndData = _pimlico(0);
+        owned.signature = _approved(owned, executorKey, _ownerSignature(owned, 0xBAD));
+        _refused(owned); // another key's signature behind a valid approval
+        owned.signature = _approved(owned, executorKey, _ownerSignature(owned, ownerKey));
+        _handle(owned);
+        assertEq(root.readyAtOf(account, keccak256(later)), block.timestamp + 24 hours);
+
+        // Welsent's paymaster fixes the gas itself: an approval in front is not read (any key), the rest decides.
+        PackedUserOperation memory viaWelsent = _op(_scheduleCall(_transferCallData(2e6)));
+        viaWelsent.signature = _approved(viaWelsent, uint256(keccak256("not the executor")), "");
+        _refused(viaWelsent); // not a plan, and no owner's signature behind it
+
+        vm.warp(block.timestamp + 24 hours);
+        // An approval too short to hold a signature: reverts, never runs the plan.
+        PackedUserOperation memory short = _op(later);
+        short.paymasterAndData = _pimlico(0);
+        short.signature = abi.encodePacked(bytes1(0x03), new bytes(64));
+        _reverted(short);
+        // Pimlico's data cut before the mode byte (52 bytes), a mode past ERC-20 (0xFE): refused.
+        PackedUserOperation memory cut = _op(later);
+        cut.paymasterAndData = abi.encodePacked(address(paymaster), uint128(200_000), uint128(50_000));
+        cut.signature = _approved(cut, executorKey, "");
+        _refused(cut);
+        PackedUserOperation memory odd = _op(later);
+        odd.paymasterAndData = abi.encodePacked(address(paymaster), uint128(200_000), uint128(50_000), bytes1(0xFE), new bytes(77));
+        odd.signature = _approved(odd, executorKey, "");
+        _refused(odd);
+        // An approval of the same userOpHash for another validator: refused.
+        PackedUserOperation memory elsewhere = _op(later);
+        elsewhere.paymasterAndData = _pimlico(0);
+        bytes32 otherDigest = keccak256(abi.encode(root.EXECUTOR_SPONSORED_TYPEHASH(), address(0xBEEF), ENTRY_POINT.getUserOpHash(elsewhere)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(executorKey, SignatureCheckerLib.toEthSignedMessageHash(otherDigest));
+        elsewhere.signature = abi.encodePacked(bytes1(0x03), r, s, v);
+        _refused(elsewhere);
+
+        // A new executor copied to the account: the earlier one's approval no longer runs the plan, the new one's does.
+        (address next, uint256 nextKey) = makeAddrAndKey("next-executor");
+        executors.setExecutor(next, _adminSignedOn(executors.executorAction(next)));
+        PackedUserOperation memory stale = _op(later);
+        stale.paymasterAndData = abi.encodePacked(address(paymaster), uint128(200_000), uint128(50_000), bytes1(0x00), uint48(0), uint48(0), new bytes(65));
+        stale.signature = _approved(stale, executorKey, "");
+        mandate.syncExecutor(account);
+        _refused(stale);
+        // allowAllBundlers off (mode byte 0x00) is verifying mode too.
+        stale.signature = _approved(stale, nextKey, "");
+        _handle(stale);
+        assertEq(token.balanceOf(recipient), 1e6);
+
+        // While a recovery is pending a due plan does not run, approved or not.
+        bytes memory frozen = _transferCallData(3e6);
+        _handle(_rootOp(_scheduleCall(frozen), ownerKey));
+        vm.warp(block.timestamp + 24 hours);
+        _install(1, _one(recoveryA));
+        WelsentRecoveryModule.RecoveryRequest memory request = _request(keccak256("pending-approved"), newOwnerKey);
+        recovery.initiate(account, request, _approvals(request, _one(recoveryA)));
+        PackedUserOperation memory held = _op(frozen);
+        held.paymasterAndData = _pimlico(0);
+        held.signature = _approved(held, nextKey, "");
+        _rejected(held, abi.encodeWithSelector(WelsentRootValidator.RecoveryPending.selector, account));
+    }
+
+    /// An admin's signature of an executors-registry action (the fixture's admin Passkey).
+    function _adminSignedOn(bytes32 action) internal view returns (WelsentAdmins.AdminSignature memory signature) {
+        uint48 validUntil = uint48(block.timestamp + 1 hours);
+        bytes32 challenge = executors.adminDigest(executors.adminNonce(), validUntil, action);
+        bytes memory authenticatorData = abi.encodePacked(sha256("admin.welsent.test"), bytes1(0x05), uint32(1));
+        string memory clientDataJSON = string.concat(
+            '{"type":"webauthn.get","challenge":"', Base64.encode(abi.encodePacked(challenge), true, true), '","origin":"https://admin.welsent.test","crossOrigin":false}'
+        );
+        (bytes32 r, bytes32 sig) = vm.signP256(0xAD111, sha256(abi.encodePacked(authenticatorData, sha256(bytes(clientDataJSON)))));
+        if (uint256(sig) > P256_N / 2) sig = bytes32(P256_N - uint256(sig));
+        (uint256 x, uint256 y) = vm.publicKeyP256(0xAD111);
+        signature = WelsentAdmins.AdminSignature({
+            x: bytes32(x), y: bytes32(y), validUntil: validUntil,
+            webAuthn: WebAuthn.WebAuthnAuth({authenticatorData: authenticatorData, clientDataJSON: clientDataJSON, challengeIndex: 23, typeIndex: 1, r: r, s: sig})
+        });
     }
 
     /// `WelsentRootValidator.setDelay(delay)` as the account's own call.

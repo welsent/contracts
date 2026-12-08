@@ -195,11 +195,11 @@ paymaster alone (unstaked, ERC-7562 bundlers refuse it): Pimlico's paymaster in 
 executor's signature of the very `userOpHash` (`0x03 ‖ signature`, `executorSponsoredDigest`) — gas, time and order
 are then Welsent's, as with its own paymaster; Pimlico's ERC-20 mode is refused. A `minCallGas` bound in the owner's
 signature was considered and dropped: it left a stranger the time and order of a plan whose call depends on state.
-Test: `test_theExecutorApprovesAPlanAndAGasFreeOperationThroughPimlico`. Accepted (with MV-3): the executor key alone
+Tests: `test_theExecutorApprovesAPlanAndAGasFreeOperationThroughPimlico`, `test_theExecutorApprovalEdges` (the approval in front of the owner's own signature, Welsent's paymaster not reading it, Pimlico's data cut before its mode byte or in an unknown mode, an approval for another validator, a stale approval after `syncExecutor`, a pending recovery). The approval has no lifetime of its own: an approved operation not included (its gas price too low) stays valid while the plan's window, the gas-free signature's `validUntil` and Pimlico's own `validUntil` (in the `userOpHash`) last — the same gas, nonce and order, only later. Accepted (with MV-3): the executor key alone
 can now do what only the paymaster signer could — send a due plan or a gas-free signature Welsent holds with too little
 gas or at a moment of its choosing, burning it (griefing and lost delay, no theft: it runs nothing unscheduled and
 nothing the owner did not sign). A rotated executor stops only once each account's copy is synced (`syncExecutor`),
-so an executor rotation syncs every account. The digest relies on the `userOpHash` carrying the chain (Kernel v3.1;
+so an executor rotation syncs every account on every network; anyone may call `syncExecutor`, and one landing between an approved operation's simulation and its inclusion fails it (availability only — it changes the value only after a rotation). The digest relies on the `userOpHash` carrying the chain (Kernel v3.1;
 a Kernel with chain-agnostic replayable hashes would need `block.chainid` in it). The
 executor's mandate signature still leaves gas out (`executorDigest`): an operation seen before it lands could be sent
 with too little gas and its items consumed unpaid (MV-3); accepted — the executor sends to a bundler, not a public
