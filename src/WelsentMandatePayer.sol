@@ -9,8 +9,9 @@ pragma solidity 0.8.28;
 /// account — and the others are paid. A skipped item stays used (it was marked in validation): paying it takes a new
 /// signature. Stateless — no storage is read or written in the account's context — and only through DELEGATECALL.
 /// The fee cap is checked here, where it may read other contracts: an item's fee leg is at most a twentieth of it plus
-/// its token's allowance — what `WelsentAllowances` sets (Welsent's cold key, a public delay), never more than ten whole tokens (by the token's own `decimals`) or, for the native coin, this network's fixed
-/// maximum (`nativeMax`, set at deployment per chain). An item above it is skipped (`SKIP_INVALID_FEE`): its validation
+/// its token's allowance — what `WelsentAllowances` sets (Welsent's cold key, a public delay), never more than ten whole
+/// tokens (by the token's own `decimals`) or, for the native coin, this network's fixed maximum (`nativeMax`, set at
+/// deployment per chain). An item above it is skipped (`SKIP_INVALID_FEE`): its validation
 /// let it through with a coarse bound only (ERC-7562 keeps validation off the allowances and the token).
 /// An item that forgets its recipient (`token` = `FORGET_TOKEN`) moves nothing; an item with a zero
 /// amount (it only made its recipient known, in validation) sends nothing to the recipient, only its fee leg.

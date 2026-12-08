@@ -356,9 +356,10 @@ contract WelsentMandateValidator {
         _addSigner(x, y, true);
     }
 
-    /// The account's `WelsentRecoveryModule` freezes payouts when a recovery starts and unfreezes them when the recovery keys
-    /// cancel it or the root and recovery keys resolve it (it calls through the account). The root key cannot reach it while a recovery is pending: the
-    /// WelsentRootValidator lets through only a removal of a signer and an exit to the account's emergency exit address then.
+    /// The account's `WelsentRecoveryModule` freezes payouts when a recovery starts and unfreezes them when the recovery
+    /// keys cancel it or the root and recovery keys resolve it (it calls through the account). The root key cannot reach
+    /// it while a recovery is pending: the WelsentRootValidator then lets through only a signer's removal, a cancellation
+    /// of the root key's own plan and an exit to the account's emergency exit address.
     function setFrozen(bool frozen) external {
         if (executorOf[msg.sender] == address(0)) revert NotInitialized(msg.sender);
         frozenOf[msg.sender] = frozen;
@@ -570,9 +571,9 @@ contract WelsentMandateValidator {
         set.proofsAt = cursor + 2 + clientLength;
     }
 
-    /// Every item of the call — well formed, its fee within the coarse cap (a twentieth plus `_feeBound`; to the treasury,
-    /// implied in its leaf), under the root the first one proves, its recipient known or signed for in the window, not paid before (its bit set here) —
-    /// the root, and the earliest expiry.
+    /// Every item of the call — well formed, its fee within the coarse cap (a twentieth plus `_feeBound`; to the
+    /// treasury, implied in its leaf), under the root the first one proves, its recipient known or signed for in the
+    /// window, not paid before (its bit set here) — the root, and the earliest expiry.
     function _checkItems(address account, bytes calldata items, bytes calldata signature, Checked memory checked) internal {
         uint256 count = items.length == 0 ? 0 : uint8(items[0]);
         for (uint256 i = 0; i < count; i++) {
@@ -589,9 +590,8 @@ contract WelsentMandateValidator {
 
     /// One item: well formed, its fee at most a twentieth plus `_feeBound` (the payer checks the exact allowance), its
     /// recipient known or signed for in the window (then known), not paid before — its bit set here (reverted with the
-    /// operation if validation fails). An amount of zero adds an
-    /// unknown recipient (window rules as a payout; a known one — invalid); `FORGET_TOKEN` forgets the recipient (any
-    /// signer, no window, nothing else in the item).
+    /// operation if validation fails). An amount of zero adds an unknown recipient (window rules as a payout; a known
+    /// one — invalid); `FORGET_TOKEN` forgets the recipient (any signer, no window, nothing else in the item).
     function _checkItem(address account, MandateItem memory item, Checked memory checked) internal returns (bool valid) {
         valid = item.validUntil != 0 && item.recipient != address(0);
         if (item.token == FORGET_TOKEN) {

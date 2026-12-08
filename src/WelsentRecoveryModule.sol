@@ -50,8 +50,9 @@ struct RecoveryExecution {
 ///  - recovery ranks above root: a contract cannot tell the owner from a thief with a copy of the same Passkey, so
 ///    every key conflict has a winner in bounded time:
 ///     - starting a recovery voids every operation the root key scheduled and freezes payouts at once (the module calls
-///       the account's `WelsentRootValidator.voidPlans` and `WelsentMandateValidator.setFrozen`); while it is pending the WelsentRootValidator
-///       lets the root key only remove a signer and exit to the emergency exit address;
+///       the account's `WelsentRootValidator.voidPlans` and `WelsentMandateValidator.setFrozen`); while it is pending the
+///       WelsentRootValidator lets the root key only remove a signer, cancel its own plan and exit to the emergency exit
+///       address;
 ///     - the root key cannot cancel a recovery: only the recovery keys can, at the same threshold
 ///       (`cancelRecovery`, any of them), and a pending request is never replaced — only cancelled;
 ///     - the root key and the recovery keys together decide at once (`resolve`): a new root key and/or new recovery keys,
@@ -60,8 +61,9 @@ struct RecoveryExecution {
 ///     - the module cannot be uninstalled and its keys cannot change while a recovery is pending;
 ///  - after the timelock anyone can `execute`: as the account, the module makes the new Passkey the only key of the
 ///    account's root WebAuthn validator (whichever the account has — read from Kernel's `rootValidator`, so the root
-///    validator can whitelist this module without a circular deployment) and, when the account has the `WelsentMandateValidator`, its only signer (every earlier mandate
-///    signer is gone). An account whose owner took the mandate module off is still recovered (root key only).
+///    validator can whitelist this module without a circular deployment) and, when the account has the
+///    `WelsentMandateValidator`, its only signer (every earlier mandate signer is gone). An account whose owner took the
+///    mandate module off is still recovered (root key only).
 /// A move to a newer version keeps the recovery keys — the newer module, installed with
 /// `abi.encode(MIGRATE, this module)`, copies them (`keysOf`); a pending recovery does not move — the WelsentRootValidator
 /// refuses a move while one is pending.
@@ -300,8 +302,9 @@ contract WelsentRecoveryModule {
     }
 
     /// After the timelock: the new Passkey becomes the only root key of the account and, when the account has the
-    /// `WelsentMandateValidator` (an executor set), its only mandate signer. Without the mandate module — the owner took it off —
-    /// only the root key changes: recovery never depends on Welsent's payout module (audit/INTERNAL_REVIEW.md RM-2).
+    /// `WelsentMandateValidator` (an executor set), its only mandate signer. Without the mandate module — the owner took
+    /// it off — only the root key changes: recovery never depends on Welsent's payout module (audit/INTERNAL_REVIEW.md
+    /// RM-2).
     function execute(address account) external {
         Pending memory recovering = pendingOf[account];
         if (recovering.readyAt == 0) revert NoPendingRecovery(account);
@@ -402,7 +405,7 @@ contract WelsentRecoveryModule {
         rootValidator = _rootValidator(account);
         (uint256 rootX, uint256 rootY) = IRootValidatorKey(rootValidator).webAuthnValidatorStorage(account);
         if (rootX == 0 || bytes32(rootX) != rootApproval.x || bytes32(rootY) != rootApproval.y) revert NotTheRootKey();
-        // A root key that is also a recovery key (made so before R3-18) never counts as both sides: refused.
+        // A root key that is also a recovery key (an earlier version allowed it, R3-18) never counts as both sides: refused.
         if (isRecoveryKey(account, rootApproval.x, rootApproval.y)) revert KeyHoldsAnotherRole(keyIdOf(rootApproval.x, rootApproval.y));
         if (!WebAuthn.verify(abi.encodePacked(challenge), true, rootApproval.webAuthn, rootApproval.x, rootApproval.y)) revert NotTheRootKey();
         _requireApprovals(account, challenge, approvals, threshold);

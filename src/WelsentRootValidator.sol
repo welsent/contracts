@@ -44,8 +44,8 @@ interface IRecoveryPending {
 ///    challenge at index 23 of `clientDataJSON`. UP and UV required, low-s.
 ///  - What a root operation may do: only Kernel `execute` as a single or batch call (no delegatecall, static call or
 ///    try mode). A call to the account itself may only be `installModule` / `uninstallModule` of the two Welsent
-///    modules — `WelsentMandateValidator` (validator) and `WelsentRecoveryModule` (executor) — without a hook. Every other account
-///    function (`upgradeTo`, `changeRootValidator`, `installValidations`, `invalidateNonce`, any other module or
+///    modules — `WelsentMandateValidator` (validator) and `WelsentRecoveryModule` (executor) — without a hook. Every other
+///    account function (`upgradeTo`, `changeRootValidator`, `installValidations`, `invalidateNonce`, any other module or
 ///    module type) is refused, so no code but Kernel's and Welsent's ever runs with the account's authority.
 ///  - No ERC-1271 signatures: `isValidSignatureWithSender` always refuses. This closes Kernel's "enable mode", in which
 ///    a root signature over an enable digest installs any validator during validation without going through
@@ -79,11 +79,12 @@ interface IRecoveryPending {
 ///    anyone's choice but the version, and only an approved version with a higher `VERSION` runs, never while a
 ///    recovery is pending.
 ///  - Recovery ranks above root:
-///     - while a recovery is pending (`WelsentRecoveryModule.pending`) the root key may only remove a mandate signer, cancel its
-///       own plan and exit to the emergency exit address: no schedule, no delay change, no new exit address, no move to
-///       a new version, no scheduled operation runs; what it had scheduled was voided when the recovery started
-///       (`voidPlans`, called by the module). The root key cannot stop a recovery: only the recovery keys
-///       (`WelsentRecoveryModule.cancelRecovery`) or the root and recovery keys together (`WelsentRecoveryModule.resolve`) do;
+///     - while a recovery is pending (`WelsentRecoveryModule.pending`) the root key may only remove a mandate signer,
+///       cancel its own plan and exit to the emergency exit address: no schedule, no delay change, no new exit address,
+///       no move to a new version, no scheduled operation runs; what it had scheduled was voided when the recovery
+///       started (`voidPlans`, called by the module). The root key cannot stop a recovery: only the recovery keys
+///       (`WelsentRecoveryModule.cancelRecovery`) or the root and recovery keys together (`WelsentRecoveryModule.resolve`)
+///       do;
 ///     - the emergency exit address (`safeAddressOf`): proposed by a signed root operation made in Welsent's signing window
 ///       (`proposeSafeAddress`; never through a plan — a tricked owner sees the address in the window), it takes effect
 ///       the owner's delay later (`applySafeAddress`, anyone), and a recovery voids a pending proposal; a recovery that
@@ -103,8 +104,8 @@ interface IRecoveryPending {
 ///    validator, account, nonce, callData, validity — as TRON's root digest; `signature = 0x01 ‖ abi.encode(validUntil,
 ///    merkleData, passkey)`): the owner signs ahead for a network not running yet, the executor replays it there when it
 ///    runs. Unsponsored, the owner still signs the userOpHash with its gas (audit/INTERNAL_REVIEW.md R2-1).
-///  - The executor's approval through Pimlico (v13 — Welsent's paymaster unstaked must not stop a plan or a first
-///    operation): `signature = 0x03 ‖ executor signature (65 bytes, EIP-191 over `executorSponsoredDigest(userOpHash)`)
+///  - The executor's approval through Pimlico, so that a plan or a first operation does not depend on Welsent's
+///    paymaster alone: `signature = 0x03 ‖ executor signature (65 bytes, EIP-191 over `executorSponsoredDigest(userOpHash)`)
 ///    ‖ the rest` — the rest empty for a due plan, else the signature as above. Valid only with Pimlico's paymaster in its
 ///    verifying mode (never its ERC-20 mode: that takes the account's tokens) and the executor the mandate module holds
 ///    for the account (`executorOf`); an account without the mandate module has only Welsent's paymaster or its owner.
@@ -169,8 +170,9 @@ contract WelsentRootValidator {
     /// The modules a root operation may install: Welsent's own, fixed at deployment.
     address public immutable mandateValidator;
     address public immutable recoveryModule;
-    /// The paymasters that may sponsor a due scheduled operation without the owner's signature, or one the owner
-    /// signed without its gas fields: the mandate module's two — Pimlico's and Welsent's own.
+    /// The mandate module's two paymasters — Pimlico's and Welsent's own. A due scheduled operation without the owner's
+    /// signature, or one the owner signed without its gas fields, needs Welsent's gas approval (`_gasFixedByWelsent`):
+    /// Welsent's paymaster, or Pimlico's in its verifying mode with the account's executor's approval.
     address public immutable paymaster;
     address public immutable welsentPaymaster;
     /// The versions an account may move to at once (`upgradeCallData`).
@@ -180,7 +182,7 @@ contract WelsentRootValidator {
     bytes32 public constant MIGRATE = keccak256("Welsent.Migrate.v1");
     /// `onUninstall` data from a recovery that installs a new root key: the exit address and its proposal are cleared too.
     bytes32 public constant RECOVERED = keccak256("Welsent.Recovered.v1");
-    /// A root signature without gas fields, for an operation one of the two paymasters sponsors — what
+    /// A root signature without gas fields, for an operation with Welsent's gas approval (`_gasFixedByWelsent`) — what
     /// the owner signs ahead for a network not running yet (its gas then unknown). `signature = 0x01 ‖ abi.encode(uint48
     /// validUntil, bytes merkleData, bytes passkeySignature)`, over `sponsoredDigest` (or a Merkle root of such leaves).
     bytes1 internal constant GAS_FREE = 0x01;
@@ -375,8 +377,9 @@ contract WelsentRootValidator {
         emit OperationCancelled(msg.sender, callDataHash);
     }
 
-    /// The owner's delay for root operations, from `MIN_DELAY` to `MAX_DELAY`. Raising it applies at once; lowering it is itself a root operation
-    /// that waits the current delay (`_checkCall`), so a stolen signature cannot first drop the delay and then act.
+    /// The owner's delay for root operations, from `MIN_DELAY` to `MAX_DELAY`. Raising it applies at once; lowering it
+    /// is itself a root operation that waits the current delay (`_checkCall`), so a stolen signature cannot first drop
+    /// the delay and then act.
     function setDelay(uint48 delay) external {
         if (delay > MAX_DELAY) revert DelayTooLong(delay);
         if (delay < MIN_DELAY) revert DelayTooShort(delay);
@@ -441,11 +444,12 @@ contract WelsentRootValidator {
 
     // ------------------------------------------------------------------ validation
 
-    /// A scheduled operation runs from `readyAt` (EntryPoint-enforced validity window), once — sponsored by the paymaster,
-    /// or signed by the owner's Passkey (its gas fields then are the owner's). Otherwise the owner's Passkey signed it,
-    /// and it may only cancel, schedule, propose an exit address (in the signing window), exit to the exit address or move
-    /// to a newer version; while a recovery is pending only remove a signer, cancel its own plan or exit. A call
-    /// outside the whitelist reverts (whatever the signature): the bundler and the executor see why.
+    /// A scheduled operation runs from `readyAt` (EntryPoint-enforced validity window), once — with Welsent's gas
+    /// approval (`_gasFixedByWelsent`), or signed by the owner's Passkey (its gas fields then are the owner's). Otherwise
+    /// the owner's Passkey signed it, and it may only cancel, schedule, propose an exit address (in the signing window),
+    /// exit to the exit address or move to a newer version; while a recovery is pending only remove a signer, cancel its
+    /// own plan or exit. A call outside the whitelist reverts (whatever the signature): the bundler and the executor see
+    /// why.
     function validateUserOp(PackedUserOperation calldata userOp, bytes32 userOpHash) external payable returns (uint256) {
         address account = msg.sender;
         bool recovering = _recovering(account);
@@ -530,7 +534,8 @@ contract WelsentRootValidator {
 
     // ------------------------------------------------------------------ the move to a newer version
 
-    /// The one operation that moves `account` to the WelsentRootValidator `newRoot` and its modules (see the contract notes).
+    /// The one operation that moves `account` to the WelsentRootValidator `newRoot` and its modules (see the contract
+    /// notes).
     function upgradeCallData(address account, address newRoot) public view returns (bytes memory) {
         address newMandate = IRootValidatorVersion(newRoot).mandateValidator();
         address newRecovery = IRootValidatorVersion(newRoot).recoveryModule();
