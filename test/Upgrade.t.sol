@@ -73,7 +73,7 @@ contract UpgradeTest is KernelFixture {
     /// The modules' version number, raised with every new set of modules: a move goes only to a higher one, so a new set
     /// that kept the earlier number would be refused by the accounts it is meant for. The tests above use a stand-in.
     function test_thisRoundsVersionNumber() public view {
-        assertEq(root.VERSION(), 12);
+        assertEq(root.VERSION(), 13);
     }
 
     /// R3-21 (EVM2-4): an account whose owner took the mandate module off still moves to a newer version (without it).

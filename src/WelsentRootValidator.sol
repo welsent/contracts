@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import {ECDSA} from "solady/utils/ECDSA.sol";
 import {MerkleProofLib} from "solady/utils/MerkleProofLib.sol";
 import {SignatureCheckerLib} from "solady/utils/SignatureCheckerLib.sol";
 import {WebAuthn} from "solady/utils/WebAuthn.sol";
@@ -59,9 +60,11 @@ interface IRecoveryPending {
 ///    operation. A front-end that tricked the owner into signing gets a delayed, visible, cancellable plan, never an
 ///    immediate effect. Payouts (`WelsentMandateValidator`) are not root operations: they never wait.
 ///  - A due scheduled operation never pays its gas from the account at a stranger's price (audit/INTERNAL_REVIEW.md
-///    R2-1): it runs sponsored by one of the mandate module's paymasters or with the root Passkey's signature over its
-///    userOpHash (the owner's own path, gas fields signed). Otherwise anyone could send it unsponsored at a gas price
-///    they chose and, as the beneficiary, keep what the account prefunded.
+///    R2-1), and its gas, time and order are never a stranger's choice (R3-17: the plan is consumed in validation, so an
+///    operation sent with too little gas, or before what it depends on, would burn it): it runs with Welsent's gas
+///    approval (`_gasFixedByWelsent` — Welsent's own paymaster's signature, or Pimlico's verifying mode with the account's
+///    executor's signature over this very userOpHash) or with the root Passkey's signature over its userOpHash (the
+///    owner's own path, gas fields signed).
 ///  - The delay: the owner chooses it with `setDelay`, from `MIN_DELAY` (non-zero, set at deployment) to `MAX_DELAY`
 ///    (72 hours); an account that never chose waits `DEFAULT_DELAY` (set at deployment, `script/WelsentDeployments.sol`).
 ///    Raising it applies at once; lowering it is scheduled under the current delay. A non-zero minimum means a stolen
@@ -95,11 +98,16 @@ interface IRecoveryPending {
 ///       `unsponsoredCap()` per day — (verification + call + pre-verification gas) × maxFeePerGas — and while a
 ///       recovery is pending only an exit may be one. A stolen root key or one blind signature burns at most a day's cap
 ///       of the account's native coin as its own bundler's fee (audit/INTERNAL_REVIEW.md R3-8).
-///  - Two paymasters — the mandate module's Pimlico's and Welsent's own (`WelsentPaymaster`) — and, for an operation one
-///    of them sponsors, a root signature without gas fields (`sponsoredDigest`: chain, validator, account, nonce,
-///    callData, validity — as TRON's root digest; `signature = 0x01 ‖ abi.encode(validUntil, merkleData, passkey)`):
-///    the owner signs ahead for a network not running yet, the executor replays it there when it runs. Unsponsored, the
-///    owner still signs the userOpHash with its gas (audit/INTERNAL_REVIEW.md R2-1).
+///  - Two paymasters — the mandate module's Pimlico's and Welsent's own (`WelsentPaymaster`) — and, for an operation with
+///    Welsent's gas approval (as a due plan above), a root signature without gas fields (`sponsoredDigest`: chain,
+///    validator, account, nonce, callData, validity — as TRON's root digest; `signature = 0x01 ‖ abi.encode(validUntil,
+///    merkleData, passkey)`): the owner signs ahead for a network not running yet, the executor replays it there when it
+///    runs. Unsponsored, the owner still signs the userOpHash with its gas (audit/INTERNAL_REVIEW.md R2-1).
+///  - The executor's approval through Pimlico (v13 — Welsent's paymaster unstaked must not stop a plan or a first
+///    operation): `signature = 0x03 ‖ executor signature (65 bytes, EIP-191 over `executorSponsoredDigest(userOpHash)`)
+///    ‖ the rest` — the rest empty for a due plan, else the signature as above. Valid only with Pimlico's paymaster in its
+///    verifying mode (never its ERC-20 mode: that takes the account's tokens) and the executor the mandate module holds
+///    for the account (`executorOf`); an account without the mandate module has only Welsent's paymaster or its owner.
 contract WelsentRootValidator {
     uint256 internal constant MODULE_TYPE_VALIDATOR = 1;
     uint256 internal constant MODULE_TYPE_EXECUTOR = 2;
@@ -126,7 +134,7 @@ contract WelsentRootValidator {
     /// This version's number; a move goes only to a higher one (`_isUpgrade`). Raised with every new set of modules
     /// (`mandateValidator`, `recoveryModule`) so accounts on an earlier version may move here.
     function VERSION() public pure virtual returns (uint256) {
-        return 12;
+        return 13;
     }
 
     /// The owner chooses the delay (`setDelay`); an account that never did waits this long. Set at deployment
@@ -181,6 +189,11 @@ contract WelsentRootValidator {
     bytes1 internal constant SELF_PAID = 0x02;
     uint48 public constant SELF_PAID_WINDOW = 1 hours;
     uint48 public constant SELF_PAID_DAY = 1 days;
+    /// The executor's approval of an operation through Pimlico: `0x03 ‖ 65-byte signature ‖ the rest of the signature`.
+    bytes1 internal constant EXECUTOR_APPROVED = 0x03;
+    /// Pimlico's singleton paymaster: `paymasterAndData[52]` — bit 0 allowAllBundlers, bits 1..7 the mode (0: verifying).
+    uint256 internal constant PIMLICO_MODE_OFFSET = 52;
+    bytes32 public constant EXECUTOR_SPONSORED_TYPEHASH = keccak256("WelsentSponsoredRootOperation(address validator,bytes32 userOpHash)");
     bytes32 public constant SPONSORED_TYPEHASH =
         keccak256("EvmRootOperation(uint256 chainId,address validator,address account,uint256 nonce,bytes32 callDataHash,uint48 validUntil)");
     bytes4 internal constant CHANGE_ROOT_VALIDATOR_SELECTOR = bytes4(keccak256("changeRootValidator(bytes21,address,bytes,bytes)"));
@@ -442,14 +455,15 @@ contract WelsentRootValidator {
             return _validateSelfPaid(account, userOp, userOpHash, recovering);
         }
         bytes32 callDataHash = keccak256(userOp.callData);
+        (bool gasFixed, bytes calldata signature) = _gasFixedByWelsent(account, userOp, userOpHash);
         Scheduled memory planned = scheduledOf[callDataHash][account];
         if (planned.readyAt != 0 && planned.epoch == epochOf[account]) {
             if (recovering) revert RecoveryPending(account);
             _checkCallData(account, userOp.callData, false, false);
-            // Never the account's gas at a stranger's price (audit/INTERNAL_REVIEW.md R2-1), and never gas a stranger
-            // chose: the plan is consumed here, so a call gas limit too low to run it would burn it (R3-17). Welsent's own
-            // paymaster (its signature covers every gas field), or the owner's signature of this very operation.
-            if (!_sponsoredByWelsent(userOp) && !_verify(account, userOpHash, userOp.signature)) return SIG_VALIDATION_FAILED;
+            // Never the account's gas at a stranger's price (audit/INTERNAL_REVIEW.md R2-1), and never gas, time or order a
+            // stranger chose: the plan is consumed here, so an operation too short of gas, or sent before what it depends
+            // on, would burn it (R3-17). Welsent's gas approval, or the owner's signature of this very operation.
+            if (!gasFixed && (signature.length == 0 || !_verify(account, userOpHash, signature))) return SIG_VALIDATION_FAILED;
             delete scheduledOf[callDataHash][account];
             emit OperationExecuted(account, callDataHash);
             // validAfter (bits 208..255) = readyAt, validUntil (160..207) = readyAt + WINDOW: no clock read here.
@@ -462,19 +476,19 @@ contract WelsentRootValidator {
                 if (recovering) revert RecoveryPending(account);
             } else if (_checkCallData(account, userOp.callData, true, recovering)) {
                 // It proposes an exit address: the signature was made in the signing window.
-                if (!_signedInWindow(userOp.signature)) revert NotInSigningWindow();
+                if (!_signedInWindow(signature)) revert NotInSigningWindow();
             }
         }
-        if (userOp.signature.length != 0 && userOp.signature[0] == GAS_FREE) {
-            // Signed without gas fields — only for an operation Welsent's own paymaster pays, whose signature fixes the gas
-            // (R3-17: through a shared paymaster anyone could send it with too little gas and burn the owner's nonce).
-            if (!_sponsoredByWelsent(userOp)) return SIG_VALIDATION_FAILED;
-            (uint48 validUntil, bytes memory merkleData, bytes memory passkeySignature) = abi.decode(userOp.signature[1:], (uint48, bytes, bytes));
+        if (signature.length != 0 && signature[0] == GAS_FREE) {
+            // Signed without gas fields — only with Welsent's gas approval (R3-17: through a shared paymaster anyone
+            // could send it with too little gas, or out of order, and burn the owner's nonce).
+            if (!gasFixed) return SIG_VALIDATION_FAILED;
+            (uint48 validUntil, bytes memory merkleData, bytes memory passkeySignature) = abi.decode(signature[1:], (uint48, bytes, bytes));
             bytes32 digest = sponsoredDigest(account, userOp.nonce, callDataHash, validUntil);
             if (validUntil == 0 || !_verifyParts(account, digest, merkleData, passkeySignature)) return SIG_VALIDATION_FAILED;
             return uint256(validUntil) << 160;
         }
-        return _verify(account, userOpHash, userOp.signature) ? SIG_VALIDATION_SUCCESS : SIG_VALIDATION_FAILED;
+        return signature.length != 0 && _verify(account, userOpHash, signature) ? SIG_VALIDATION_SUCCESS : SIG_VALIDATION_FAILED;
     }
 
     /// What the root key signs for a sponsored operation instead of its userOpHash — no gas fields, no paymaster.
@@ -482,10 +496,31 @@ contract WelsentRootValidator {
         return keccak256(abi.encode(SPONSORED_TYPEHASH, block.chainid, address(this), account, nonce, callDataHash, validUntil));
     }
 
-    /// Welsent's own paymaster pays for `userOp` — its signer approved exactly these gas fields (`sponsorHash`).
-    function _sponsoredByWelsent(PackedUserOperation calldata userOp) internal view returns (bool) {
-        if (userOp.paymasterAndData.length < 20 || welsentPaymaster == address(0)) return false;
-        return address(bytes20(userOp.paymasterAndData[:20])) == welsentPaymaster;
+    /// What the account's executor signs (EIP-191) to approve an operation Pimlico sponsors: its userOpHash — every gas
+    /// field, the paymaster's data, the nonce, the chain — and this validator.
+    function executorSponsoredDigest(bytes32 userOpHash) public view returns (bytes32) {
+        return keccak256(abi.encode(EXECUTOR_SPONSORED_TYPEHASH, address(this), userOpHash));
+    }
+
+    /// Whether Welsent fixed this operation's gas (and with it its time and order): Welsent's own paymaster pays — its
+    /// signer approved exactly these gas fields (`sponsorHash`) — or Pimlico's verifying mode pays and the signature
+    /// starts with the account's executor's approval of this userOpHash. `signature` — the rest after that approval.
+    function _gasFixedByWelsent(address account, PackedUserOperation calldata userOp, bytes32 userOpHash)
+        internal
+        view
+        returns (bool gasFixed, bytes calldata signature)
+    {
+        signature = userOp.signature;
+        bytes calldata sponsor = userOp.paymasterAndData;
+        if (sponsor.length >= 20 && welsentPaymaster != address(0) && address(bytes20(sponsor[:20])) == welsentPaymaster) gasFixed = true;
+        if (signature.length < 66 || signature[0] != EXECUTOR_APPROVED) return (gasFixed, signature);
+        bytes calldata approval = signature[1:66];
+        signature = signature[66:];
+        if (gasFixed || paymaster == address(0) || sponsor.length <= PIMLICO_MODE_OFFSET) return (gasFixed, signature);
+        if (address(bytes20(sponsor[:20])) != paymaster || uint8(sponsor[PIMLICO_MODE_OFFSET]) >> 1 != 0) return (false, signature);
+        address executor = WelsentMandateValidator(mandateValidator).executorOf(account);
+        if (executor == address(0)) return (false, signature);
+        gasFixed = ECDSA.tryRecoverCalldata(SignatureCheckerLib.toEthSignedMessageHash(executorSponsoredDigest(userOpHash)), approval) == executor;
     }
 
     /// The root key never signs ERC-1271 messages — this also refuses Kernel's enable mode (see the contract notes).

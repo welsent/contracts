@@ -6,7 +6,7 @@ import {SignatureCheckerLib} from "solady/utils/SignatureCheckerLib.sol";
 import {WelsentMandateValidator, PackedUserOperation} from "../src/WelsentMandateValidator.sol";
 import {RecoveryExecution, WelsentRecoveryModule} from "../src/WelsentRecoveryModule.sol";
 import {WelsentRootValidator} from "../src/WelsentRootValidator.sol";
-import {IKernel, KernelFixture} from "./KernelFixture.sol";
+import {IKernel, KernelFixture, RecoveryTestPaymaster} from "./KernelFixture.sol";
 
 /// A module nobody vetted: as a validator it accepts any signature, as an executor it can run anything as the account.
 contract ForeignModule {
@@ -216,7 +216,8 @@ contract RootValidatorTest is KernelFixture {
 
     /// R3-17 (EVM2-1): through a shared sponsor (Pimlico's paymaster sponsors anyone's operation) a stranger could send a
     /// due plan or a gas-free signature with too little call gas — consumed in validation, reverted in execution. Only
-    /// Welsent's own paymaster (its signature fixes the gas) or the owner's signature of the very operation is accepted.
+    /// Welsent's gas approval (its own paymaster, or Pimlico's with the executor's signature) or the owner's signature of
+    /// the very operation is accepted.
     function test_aStrangerCannotBurnAPlanWithTooLittleGas() public {
         bytes memory transfer = _transferCallData(1e6);
         _handle(_rootOp(_scheduleCall(transfer), ownerKey));
@@ -238,6 +239,95 @@ contract RootValidatorTest is KernelFixture {
         uint48 until = uint48(block.timestamp + 1 days);
         free.signature = _gasFree(until, root.sponsoredDigest(account, free.nonce, keccak256(free.callData), until), "");
         _refused(free);
+    }
+
+    /// Pimlico's singleton paymaster data: gas limits, the mode byte (mode << 1 | allowAllBundlers), validity, signature.
+    function _pimlico(uint8 mode) internal view returns (bytes memory) {
+        return abi.encodePacked(address(paymaster), uint128(200_000), uint128(50_000), bytes1(mode << 1 | 1), uint48(0), uint48(0), new bytes(65));
+    }
+
+    /// `0x03 ‖ key's EIP-191 signature of executorSponsoredDigest(userOpHash) ‖ rest`.
+    function _approved(PackedUserOperation memory op, uint256 key, bytes memory rest) internal view returns (bytes memory) {
+        bytes32 digest = SignatureCheckerLib.toEthSignedMessageHash(root.executorSponsoredDigest(ENTRY_POINT.getUserOpHash(op)));
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(bytes1(0x03), r, s, v, rest);
+    }
+
+    /// v13: through Pimlico (Welsent's paymaster unstaked or down) a due plan and a gas-free signature run with the account's
+    /// executor's approval of the very userOpHash — gas, time and order Welsent's, as with its own paymaster (R3-17). Never
+    /// in Pimlico's ERC-20 mode, never with another key's approval, never for an account without the mandate module.
+    function test_theExecutorApprovesAPlanAndAGasFreeOperationThroughPimlico() public {
+        bytes memory transfer = _transferCallData(1e6);
+        _handle(_rootOp(_scheduleCall(transfer), ownerKey));
+        vm.warp(block.timestamp + 24 hours);
+        PackedUserOperation memory op = _op(transfer);
+        op.paymasterAndData = _pimlico(0);
+        _refused(op); // no approval
+        op.signature = _approved(op, uint256(keccak256("not the executor")), "");
+        _refused(op);
+        // An approval of other gas fields: a stranger lowered the call gas after the executor signed.
+        op.signature = _approved(op, executorKey, "");
+        op.accountGasLimits = bytes32((uint256(3_000_000) << 128) | 5_000);
+        _refused(op);
+        // Pimlico's ERC-20 mode takes the account's tokens: refused even with the executor's approval.
+        PackedUserOperation memory erc20 = _op(transfer);
+        erc20.paymasterAndData = _pimlico(1);
+        erc20.signature = _approved(erc20, executorKey, "");
+        _refused(erc20);
+        assertEq(root.readyAtOf(account, keccak256(transfer)), block.timestamp, "the plan is still there");
+        op = _op(transfer);
+        op.paymasterAndData = _pimlico(0);
+        op.signature = _approved(op, executorKey, "");
+        vm.prank(address(0xD00D)); // anyone may submit it
+        _handle(op);
+        assertEq(token.balanceOf(recipient), 1e6);
+
+        // The owner's signature without gas fields, through Pimlico with the executor's approval.
+        bytes memory later = _transferCallData(2e6);
+        PackedUserOperation memory free = _op(_scheduleCall(later));
+        free.paymasterAndData = _pimlico(0);
+        uint48 until = uint48(block.timestamp + 1 days);
+        bytes memory gasFree = _gasFree(until, root.sponsoredDigest(account, free.nonce, keccak256(free.callData), until), "");
+        free.signature = gasFree;
+        _refused(free);
+        // Its gas fields changed after the executor's approval: refused.
+        free.signature = _approved(free, executorKey, gasFree);
+        free.gasFees = bytes32((uint256(3 gwei) << 128) | 2 gwei);
+        _refused(free);
+        free.gasFees = bytes32((uint256(1 gwei) << 128) | 1 gwei);
+        // Another paymaster, or a Pimlico mode other than verifying: refused.
+        address other = address(new RecoveryTestPaymaster());
+        ENTRY_POINT.depositTo{value: 1 ether}(other);
+        free.paymasterAndData = abi.encodePacked(other, uint128(200_000), uint128(50_000), bytes1(0x01), new bytes(77));
+        free.signature = _approved(free, executorKey, gasFree);
+        _refused(free);
+        free.paymasterAndData = _pimlico(2);
+        free.signature = _approved(free, executorKey, gasFree);
+        _refused(free);
+        free.paymasterAndData = _pimlico(0);
+        free.signature = _approved(free, executorKey, gasFree);
+        _handle(free);
+        assertEq(root.readyAtOf(account, keccak256(later)), block.timestamp + 24 hours);
+
+        // The executor alone runs nothing unscheduled: an approved operation still needs the owner's signature.
+        PackedUserOperation memory unscheduled = _op(_transferCallData(4e6));
+        unscheduled.paymasterAndData = _pimlico(0);
+        unscheduled.signature = _approved(unscheduled, executorKey, "");
+        _rejected(unscheduled, abi.encodeWithSelector(WelsentRootValidator.MustBeScheduled.selector, address(token), ERC20_TRANSFER));
+        PackedUserOperation memory removal = _op(_execute(address(root), abi.encodeCall(WelsentRootValidator.cancel, (keccak256(later)))));
+        removal.paymasterAndData = _pimlico(0);
+        removal.signature = _approved(removal, executorKey, "");
+        _refused(removal);
+        assertEq(root.readyAtOf(account, keccak256(later)), block.timestamp + 24 hours, "the executor cannot cancel the owner's plan");
+
+        // Without the mandate module the account has no executor: only Welsent's paymaster or the owner.
+        _runRoot(_self(abi.encodeCall(IKernel.uninstallModule, (1, address(mandate), bytes("")))), ownerKey);
+        _handle(_rootOp(_scheduleCall(_transferCallData(3e6)), ownerKey));
+        vm.warp(block.timestamp + 24 hours);
+        PackedUserOperation memory orphan = _op(_transferCallData(3e6));
+        orphan.paymasterAndData = _pimlico(0);
+        orphan.signature = _approved(orphan, executorKey, "");
+        _refused(orphan);
     }
 
     /// `WelsentRootValidator.setDelay(delay)` as the account's own call.

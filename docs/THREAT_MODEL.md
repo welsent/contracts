@@ -65,7 +65,7 @@ Each invariant holds against every attacker above unless its line names an accep
 |---|---|---|
 | T1 | A signed root operation takes effect at once only if it is in the immediate set: cancellations, scheduling, a non-shortening delay change, an exit to the applied exit address, a window-signed exit-address proposal, a move to a newer registered version | `WelsentRootValidator`, `WelsentWallet`, `welsent_wallet`, `welsent_wallet.tolk` |
 | T2 | A plan runs once, exactly as hashed, in `[readyAt, readyAt + 7 days]`, never while a recovery is pending, never after a root key change or `voidPlans` | same |
-| T3 | A due plan never pays gas at a third party's price or with gas a third party chose (EVM: Welsent's paymaster, whose signature covers every gas field, or the root key signed the operation hash, R3-17) | `WelsentRootValidator`, `WelsentPaymaster` |
+| T3 | A due plan never pays gas at a third party's price or with gas a third party chose (EVM: Welsent's paymaster, whose signature covers every gas field, or Pimlico's verifying mode with the executor's signature of the operation hash (v13; a leaked executor key can burn a plan by its gas or timing, not run anything — accepted with MV-3), or the root key signed the operation hash, R3-17) | `WelsentRootValidator`, `WelsentPaymaster` |
 | T4 | The delay is 1–72 hours; shortening it waits the current delay | every wallet |
 
 ### Recovery

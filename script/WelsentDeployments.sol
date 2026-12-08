@@ -17,9 +17,9 @@ import {WelsentPaymaster, WelsentPaymasterProxy} from "../src/WelsentPaymaster.s
 abstract contract WelsentDeployments is Script {
     /// A new `WelsentMandateValidator` salt gives it a new address, so `WelsentRecoveryModule` (its constructor names it)
     /// and `WelsentRootValidator` (its whitelist) need new salts too.
-    bytes32 constant MANDATE_VALIDATOR_SALT = keccak256("welsent.mandate-validator.v12");
-    bytes32 constant RECOVERY_MODULE_SALT = keccak256("welsent.recovery-module.v14");
-    bytes32 constant ROOT_VALIDATOR_SALT = keccak256("welsent.root-validator.v12");
+    bytes32 constant MANDATE_VALIDATOR_SALT = keccak256("welsent.mandate-validator.v13");
+    bytes32 constant RECOVERY_MODULE_SALT = keccak256("welsent.recovery-module.v15");
+    bytes32 constant ROOT_VALIDATOR_SALT = keccak256("welsent.root-validator.v13");
     bytes32 constant REGISTRY_SALT = keccak256("welsent.registry.v1");
     /// Pimlico's paymaster (v0.7), the same address on every EVM network — one of the two sponsors of mandate operations.
     address constant PAYMASTER = 0x777777777777AeC03fd955926DbF81597e66834C;

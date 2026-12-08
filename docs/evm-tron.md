@@ -129,7 +129,8 @@ has one origin, `https://sign.welsent.com`.
 | (item leaf) | `keccak256(abi.encode(ITEM_TYPEHASH, chainId, module, account, token, recipient, amount, feeRecipient, feeAmount, validUntil, itemId))`, `ITEM_TYPEHASH = keccak256("MandateItem(uint256 chainId,address module,address account,address token,address recipient,uint256 amount,address feeRecipient,uint256 feeAmount,uint48 validUntil,bytes32 itemId)")` | chain, module (TRON: the wallet), account (TRON: the wallet), the item; `feeRecipient` is the treasury when `feeAmount ≠ 0`, else zero |
 | Executor (EVM) | EIP-191 of `keccak256(abi.encode(keccak256("MandateExecution(uint256 chainId,address module,address account,uint256 nonce,bytes32 callDataHash)"), chainId, module, account, nonce, keccak256(callData)))` | chain, module, account, nonce, callData; no gas fields, no paymaster |
 | Root key (EVM) | the `userOpHash`, or EIP-191 of a Merkle root whose leaves are `userOpHash`es | everything in the operation |
-| Root key (EVM, gas-free) | `keccak256(abi.encode(keccak256("EvmRootOperation(uint256 chainId,address validator,address account,uint256 nonce,bytes32 callDataHash,uint48 validUntil)"), …))`, or EIP-191 of a Merkle root of such leaves | no gas fields, no paymaster; only valid when one of the two paymasters sponsors |
+| Root key (EVM, gas-free) | `keccak256(abi.encode(keccak256("EvmRootOperation(uint256 chainId,address validator,address account,uint256 nonce,bytes32 callDataHash,uint48 validUntil)"), …))`, or EIP-191 of a Merkle root of such leaves | no gas fields, no paymaster; only valid with Welsent's gas approval (below) |
+| Executor's gas approval (EVM root, v13) | EIP-191 of `keccak256(abi.encode(keccak256("WelsentSponsoredRootOperation(address validator,bytes32 userOpHash)"), validator, userOpHash))` | the whole operation: gas fields, paymaster data, nonce, chain (through the `userOpHash`) |
 | Root key (TRON) | `keccak256(abi.encode(keccak256("RootOperation(uint256 chainId,address account,uint256 nonce,uint48 validUntil,bytes32 callsHash)"), chainId, wallet, nonce, validUntil, keccak256(abi.encode(calls))))`, or EIP-191 of a Merkle root | chain, wallet, nonce, expiry, calls |
 | Recovery keys (start) | `keccak256(abi.encode(keccak256("Welsent.Recovery.v1"), module, account, requestId, newX, newY, authenticatorIdHash, validUntil))` | module and account, **no chain id** |
 | Recovery keys (cancel) | `keccak256(abi.encode(keccak256("Welsent.RecoveryCancel.v1"), module, account, requestId, validUntil))` | the pending request |
@@ -295,9 +296,16 @@ directly (as the recovery module does).
   `passkeySignature = abi.encode(authenticatorData, clientDataJSON, typeIndex, r, s, usePrecompiled)`, challenge at
   index 23. This is ZeroDev's multi-chain WebAuthn validator format.
 - Gas-free: `0x01 ‖ abi.encode(uint48 validUntil, merkleData, passkeySignature)` over `sponsoredDigest`; accepted only
-  if Welsent's own paymaster sponsors (its signature fixes the gas fields; Pimlico's shared paymaster would let anyone
-  send it with too little call gas and burn the nonce — audit/INTERNAL_REVIEW.md R3-17), `validUntil ≠ 0` (returned as
-  the operation's `validUntil`).
+  with Welsent's gas approval (Pimlico's shared paymaster alone would let anyone send it with too little call gas, or
+  out of order, and burn the nonce — audit/INTERNAL_REVIEW.md R3-17), `validUntil ≠ 0` (returned as the operation's
+  `validUntil`).
+- Welsent's gas approval (`_gasFixedByWelsent`) is either Welsent's own paymaster sponsoring (its signer signed every gas
+  field), or — v13, so an unstaked or failing Welsent paymaster never stops a plan or a first operation — Pimlico's
+  paymaster in its verifying mode (`paymasterAndData[52] >> 1 == 0`; never its ERC-20 mode, which takes the account's
+  tokens) with the signature prefixed `0x03 ‖ 65-byte executor signature` over `executorSponsoredDigest(userOpHash)` by
+  the executor the mandate module holds for the account (`executorOf`; none without the module). The rest of the
+  signature follows the prefix: empty for a due plan, the gas-free or `userOpHash` form otherwise. The owner's signed
+  digests do not change.
 - A `userOpHash` signature carries no expiry; the nonce prevents replay.
 
 ### Validation decision
@@ -311,7 +319,7 @@ directly (as the recovery module does).
    no clock, the EntryPoint makes `at` the time. A due plan or any other root operation then follows the rules below,
    with the owner's signature always required.
 2. A plan exists for `keccak256(callData)` in the current epoch: revert if a recovery is pending; check the whitelist
-   (after-delay rules); require sponsorship by one of the two paymasters or the root key's `userOpHash` signature; delete
+   (after-delay rules); require Welsent's gas approval or the root key's `userOpHash` signature; delete
    the plan; return `validAfter = readyAt`, `validUntil = readyAt + WINDOW` (the EntryPoint enforces the window).
 3. Otherwise, unless the callData is an exit: if it is the exact move (`_isUpgrade`), revert while a recovery is
    pending; else check the immediate rules (revert on violation); if it proposes an exit address, the signature's
@@ -378,8 +386,9 @@ off still moves; the recovery module's two only when installed):
 - A plan runs once, exactly as hashed, in `[readyAt, readyAt + 7 days]`, never while a recovery is pending, never after
   a root key change or `voidPlans`.
 - A due plan never pays gas from the account at a third party's price, and never runs with gas a third party chose (it
-  is consumed in validation, so too little call gas would burn it): sponsored by Welsent's own paymaster, whose signature
-  covers every gas field, or the root key signed its `userOpHash` (R3-17); unsponsored operations are capped per chain.
+  is consumed in validation, so too little call gas would burn it): Welsent's own paymaster, whose signature covers every
+  gas field, or Pimlico's verifying mode with the executor's signature of its `userOpHash`, or the root key signed its
+  `userOpHash` (R3-17); unsponsored operations are capped per chain.
 - The exit sends only to `safeAddressOf`; the exit address only changes through a window-signed proposal plus the delay.
 - A plan may call any external contract (e.g. token approvals) and, through direct calls, the modules' own
   `onInstall`/`onUninstall`: this is the owner's power after the delay.
@@ -685,9 +694,9 @@ their inputs (profile, registry owner, executors registries, paymaster signer, �
 | `WelsentAllowances` | `welsent.allowances.v1` | owner, delay |
 | `WelsentExecutors` | `welsent.executors.v2` | owner, executor, admins |
 | `WelsentPaymaster` / proxy | `welsent.paymaster-implementation.v1` / `welsent.paymaster.v1` | — / implementation, owner, signer |
-| `WelsentMandateValidator` | `welsent.mandate-validator.v12` | Pimlico paymaster, Welsent paymaster, origins, allowances, native maxima, executors registries |
-| `WelsentRecoveryModule` | `welsent.recovery-module.v14` | mandate validator, recovery delay |
-| `WelsentRootValidator` | `welsent.root-validator.v12` | mandate validator, recovery module, registry, default delay, minimum delay, unsponsored caps |
+| `WelsentMandateValidator` | `welsent.mandate-validator.v13` | Pimlico paymaster, Welsent paymaster, origins, allowances, native maxima, executors registries |
+| `WelsentRecoveryModule` | `welsent.recovery-module.v15` | mandate validator, recovery delay |
+| `WelsentRootValidator` | `welsent.root-validator.v13` | mandate validator, recovery module, registry, default delay, minimum delay, unsponsored caps |
 | `WelsentAcquiringEscrow` | `welsent.acquiring-escrow.v9` | owner, operator, `0xff`, admins |
 | `WelsentAccessKeyBackup` | `welsent.access-key-backup.v1` | — |
 

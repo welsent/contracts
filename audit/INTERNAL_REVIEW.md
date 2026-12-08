@@ -189,7 +189,18 @@ module's two paymasters was accepted — Pimlico's among them, which sponsors an
 plan with a call gas limit too low to run it: consumed, reverted, the owner scheduled again and waited again, and so on
 for every timelocked change; a gas-free (`0x01`) signature of another network could be sent the same way, burning the
 owner's nonce there. Now both paths accept only Welsent's own paymaster, whose signature covers every gas field (or, for
-a plan, the root key's signature of the very `userOpHash`). Test: `test_aStrangerCannotBurnAPlanWithTooLittleGas`. The
+a plan, the root key's signature of the very `userOpHash`). Test: `test_aStrangerCannotBurnAPlanWithTooLittleGas`.
+v13 (2026-12-08) adds a second approval of the same strength, so plans and first operations do not depend on Welsent's
+paymaster alone (unstaked, ERC-7562 bundlers refuse it): Pimlico's paymaster in its verifying mode with the account's
+executor's signature of the very `userOpHash` (`0x03 ‖ signature`, `executorSponsoredDigest`) — gas, time and order
+are then Welsent's, as with its own paymaster; Pimlico's ERC-20 mode is refused. A `minCallGas` bound in the owner's
+signature was considered and dropped: it left a stranger the time and order of a plan whose call depends on state.
+Test: `test_theExecutorApprovesAPlanAndAGasFreeOperationThroughPimlico`. Accepted (with MV-3): the executor key alone
+can now do what only the paymaster signer could — send a due plan or a gas-free signature Welsent holds with too little
+gas or at a moment of its choosing, burning it (griefing and lost delay, no theft: it runs nothing unscheduled and
+nothing the owner did not sign). A rotated executor stops only once each account's copy is synced (`syncExecutor`),
+so an executor rotation syncs every account. The digest relies on the `userOpHash` carrying the chain (Kernel v3.1;
+a Kernel with chain-agnostic replayable hashes would need `block.chainid` in it). The
 executor's mandate signature still leaves gas out (`executorDigest`): an operation seen before it lands could be sent
 with too little gas and its items consumed unpaid (MV-3); accepted — the executor sends to a bundler, not a public
 mempool. Solana (SOL2-1): an admin's refund approval (`["approval", action]`) kept its `valid_until` of any length and
