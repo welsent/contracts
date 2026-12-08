@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { previousMandateValidators } from './root-operation.js';
 
-const MAINNET_V13 = '0x93469bB1aF83F0Dbf5e38583E195f9B82447b55f';
+const MAINNET_V13 = '0xF3adEDcDE5A585EdA60F4938EDad7D3724b02313';
 const MAINNET_V12 = '0x71A81C7e0D8BB96fB0436aa50346458249053042';
 
 describe('the modules a mandate module replaced', () => {
