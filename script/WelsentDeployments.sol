@@ -44,10 +44,11 @@ abstract contract WelsentDeployments is Script {
     /// change of WelsentMandateValidator changes the implementation's bytecode metadata and the address computed from the
     /// current source: once a family's paymaster is deployed, its address is pinned here.
     address constant TESTNET_WELSENT_PAYMASTER = 0x787c65F2132dE48221acE67ccD4af7Bb38E7416F;
+    /// The main networks' paymaster proxy (deployed 2026-11-28, artifacts/deployments/mainnet.json), pinned the same way.
+    address constant MAINNET_WELSENT_PAYMASTER = 0xA422e35e9Bd7341DD14A31a3df6BB505E7cF3A82;
 
     function welsentPaymasterAddress() internal view returns (address) {
-        if (!mainnet()) return TESTNET_WELSENT_PAYMASTER;
-        return vm.computeCreate2Address(PAYMASTER_SALT, keccak256(paymasterCode()));
+        return mainnet() ? MAINNET_WELSENT_PAYMASTER : TESTNET_WELSENT_PAYMASTER;
     }
 
     /// The signing window origins WelsentMandateValidator accepts for a payout to a new recipient (audit/INTERNAL_REVIEW.md X-1):
