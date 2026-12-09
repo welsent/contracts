@@ -15,10 +15,12 @@ contract DeployPaymaster is WelsentDeployments {
         address implementation = paymasterImplementationAddress();
         paymaster = welsentPaymasterAddress();
         vm.startBroadcast();
-        if (implementation.code.length == 0) {
-            require(address(new WelsentPaymaster{salt: PAYMASTER_IMPLEMENTATION_SALT}()) == implementation, "unexpected implementation");
-        }
+        // A deployed paymaster keeps its implementation: the implementation's address follows the source of its
+        // imports, so a later edit there must not deploy a second one beside it.
         if (paymaster.code.length == 0) {
+            if (implementation.code.length == 0) {
+                require(address(new WelsentPaymaster{salt: PAYMASTER_IMPLEMENTATION_SALT}()) == implementation, "unexpected implementation");
+            }
             address created = address(new WelsentPaymasterProxy{salt: PAYMASTER_SALT}(
                 implementation, vm.envAddress("WELSENT_REGISTRY_OWNER"), vm.envAddress("WELSENT_PAYMASTER_SIGNER")
             ));
