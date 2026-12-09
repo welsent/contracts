@@ -1,5 +1,5 @@
 {
-  "$comment": "Welsent's contracts on mainnet (deployed 2026-11-28 from tag mainnet-v1; sources unchanged since b06e400). Read on chain 2026-11-29: EVM verified on the explorers, TRON and TON by scripts/reproduce-mainnet.ts. Only Welsent's contracts; tokens and keys are not here.",
+  "$comment": "Welsent's contracts on mainnet (deployed 2026-11-28 from tag mainnet-v1; sources unchanged since b06e400). Read on chain 2026-11-29: EVM verified on the explorers, TRON and TON by scripts/reproduce-mainnet.ts. The EVM MandateValidator (with its MandatePayer), RecoveryModule and RootValidator are v13, deployed 2026-12-09 from 86bad8f; WelsentPaymaster's implementation stays the one built from b06e400. Only Welsent's contracts; tokens and keys are not here.",
   "deployedAt": "2026-11-28",
   "evm": {
     "$comment": "The same address on every chain (CREATE2). Kernel v3.1 accounts, EntryPoint v0.7.",
@@ -10,10 +10,10 @@
       { "name": "Polygon", "chainId": 137 }
     ],
     "contracts": {
-      "WelsentMandateValidator": "0x71A81C7e0D8BB96fB0436aa50346458249053042",
-      "WelsentMandatePayer": "0x718aD734688BC012b69AAb52652Ca1B848de1F9e",
-      "WelsentRootValidator": "0x268117a0D87BBF16072435eB0236552e2C75a6CA",
-      "WelsentRecoveryModule": "0xCeDc3E6CF28f529ad10E47D89be1a27322E792f3",
+      "WelsentMandateValidator": "0xF3adEDcDE5A585EdA60F4938EDad7D3724b02313",
+      "WelsentMandatePayer": "0x1293108AEDD63067EB954e908A1Cd7A24324ffd3",
+      "WelsentRootValidator": "0x75276E229b63745e0E713a0Eda9ea6c4cBdaC727",
+      "WelsentRecoveryModule": "0xb4A44aAaDf8C28AC120EEc860F7e4B5B5bc20068",
       "WelsentExecutors": "0x6F13F613c05485672C663d5eE498e30bB6dD8Cc0",
       "WelsentAcquiringEscrow": "0x5721661410f1662b434cE23874345D6562b00530",
       "WelsentAcquiringReceiver": "0xB41468A63B49D1552d79F43B7657197B1018736F",
