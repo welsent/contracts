@@ -17,6 +17,8 @@ third-party contracts these rely on, is in [`SCOPE.md`](./SCOPE.md).
 | `src/WelsentAdmins.sol`, `src/WelsentExecutors.sol` | `WelsentAdmins` (abstract), `WelsentExecutors` | EVM, TRON |
 | `src/WelsentPaymaster.sol` | `WelsentPaymaster`, `WelsentPaymasterProxy` | EVM |
 | `src/WelsentAcquiringEscrow.sol` | `WelsentAcquiringEscrow`, `WelsentAcquiringReceiver` | EVM, TRON |
+| `src/WelsentEscrow.sol` | `WelsentEscrow`, `WelsentEscrowReceiver`, `WelsentEscrowProxy` (not deployed yet) | EVM, TRON |
+| `src/WelsentQuorumAdmins.sol` | `WelsentQuorumAdmins` (abstract, for `WelsentEscrow`) | EVM, TRON |
 | `src/WelsentAccessKeyBackup.sol` | `WelsentAccessKeyBackup` | EVM |
 
 Compiler: solc 0.8.28, `evm_version = cancun`, optimizer 200 runs (`foundry.toml`). The TRON contracts are built by the
@@ -71,6 +73,8 @@ Passkey — not to the code.
 - `WelsentPaymaster` — Welsent's own ERC-4337 verifying paymaster, accepted beside Pimlico's.
 - `WelsentAcquiringEscrow` — invoice payments: a CREATE2 receiver per payment, release to the company and the
   treasury, refunds.
+- `WelsentEscrow` — the next escrow (not deployed yet): a receiver for many payments, shares for a platform, a freeze, a
+  release by anyone after a notice, refunds to an address the merchant signed (§12a).
 - `WelsentAccessKeyBackup` — encrypted blobs addressed by a key derived from a Passkey.
 
 Off-chain encodings of everything signed here live in `signing/` (`@welsent/signing`). The executor is Welsent's
@@ -673,6 +677,66 @@ treasury, within what is left of `maxFee` (shared with releases); `amount` to `t
 - Changing any term gives another receiver address.
 - An admin signature is bound to the escrow, chain, nonce and exact refund or operator.
 
+## 12a. `WelsentEscrow`
+
+Not deployed yet. An ERC-1967 proxy (`WelsentEscrowProxy`) that calls `initialize(owner, operator, admins, threshold)` in
+its constructor; the implementation fixes the CREATE2 prefix, `MIN_HOLD`, `BUCKET`, `UPGRADE_DELAY` and the signing
+window's origins, and cannot be initialized itself.
+
+### Terms and receivers
+
+`Template {version = 1, mode, token, merchant, authority, treasury, welsentBps, platform, platformBps, maxGasPerRelease,
+holdPeriod, ext = 0}`, `Terms {template, index, refundTo}`. The receiver is a minimal clone at
+`keccak256(create2Prefix ‖ escrow ‖ salt ‖ initCodeHash)[12:]`,
+`salt = keccak256(abi.encode(keccak256(abi.encode(template)), index, refundTo))`. `receiverOf` reverts for invalid terms:
+`welsentBps ≤ 200`, `platformBps ≤ 5000` and zero exactly without a platform, `MIN_HOLD ≤ holdPeriod ≤ 7 days`, the
+merchant, the treasury and the platform different from each other, the token and the escrow; `refundTo` only with `mode`
+1 (INSTANT) and never one of them. Clones point at `receiverImplementation`, which no upgrade can change.
+
+### Accounting
+
+Per receiver and token: `out` — everything that has left or was set aside, ever; `frozen`; `owedTotal`; `seq` — the
+number of movements. `free = balance − frozen − owedTotal`.
+
+A contract cannot know when money arrived, so a notice records the total: `giveNotice` stores `out + free` (everything
+that has arrived so far) for the current `BUCKET` of time; a second notice in the bucket only raises it. From
+`(bucket + 1) × BUCKET + holdPeriod` on `releaseNoticed` releases `notice − out`, at most `free`: what came after the
+notice stays, what left meanwhile is not released twice, and nobody can delay somebody else's notice.
+
+### Entry points
+
+| Function | Caller | Rules |
+|---|---|---|
+| `release(terms, token, amount, welsentFee, gasSurcharge, seq)` | operator | `seq` is the stored one; `0 < amount ≤ free`; `welsentFee ≤ welsentBps`; `gasSurcharge ≤ maxGasPerRelease` and ≤ 20% of the amount; the platform gets exactly `platformBps`; the merchant the rest |
+| `refundPayer(terms, token, amount, seq)` | operator | only to `refundTo` |
+| `refundSigned(terms, token, to, amount, refundId, validUntil, proof)` | operator | signed by the template's `authority` in the signing window, or by a key it certified there (≤ 365 days); once; never to a recipient of releases; bound terms — only to `refundTo` |
+| `giveNotice(terms, token)`, `releaseNoticed(terms, token, bucket)` | anyone | above; to `refundTo` whole when bound, otherwise the usual shares with Welsent's fee at its cap and no surcharge |
+| `payOwed(receiver, token, recipient)` | anyone | pays a part that could not be delivered |
+| `freeze`, `releaseFrozen(terms, token, amount, reasonHash, signatures)` | anyone, signed by the admins | `≤ free` / `≤ frozen`; released only to the merchant with the usual shares |
+| `setOperator(operator, signatures)` / `disableOperator()` | admins / the owner or the operator | at once |
+| `proposeUpgrade(implementation, codeHash, migrationHash)` | owner | applied by anyone `UPGRADE_DELAY` later, within 7 days (`applyUpgrade`); the owner or the admins cancel |
+
+A token other than `template.token` goes whole, without shares. A platform or treasury that cannot be paid (blocked by the
+token's issuer) is owed its part and does not stop the merchant; a merchant that cannot be paid stops the release. Native
+transfers get 100,000 gas. Only for networks whose native coin is not also an ERC-20 token.
+
+`authority = keccak256(abi.encode(uint8 scheme, bytes key))`; scheme 1 — P-256, `key = abi.encode(x, y)`. Signed values:
+`keccak256(abi.encode(keccak256("Welsent.EscrowRefund.v1"), chainId, escrow, receiver, token, to, amount, refundId,
+validUntil))` and `keccak256(abi.encode(keccak256("Welsent.EscrowDelegate.v1"), chainId, escrow, templateHash, keyHash,
+validUntil))`.
+
+**`WelsentQuorumAdmins`** works as `WelsentAdmins` (§10) with two differences: an action needs `adminThreshold` signatures
+of different admins over one nonce, and a list announced by the owner waits `UPGRADE_DELAY`, not 24 hours — otherwise a
+stolen owner key would replace the admins who can cancel its upgrade. Domain `keccak256("WelsentEscrowAdmin.v1")`.
+
+### Invariants worth attacking
+
+- Money leaves a receiver only to the merchant, the platform, the treasury, the bound payer, or an address the
+  `authority` signed.
+- `balance ≥ frozen + owedTotal`; frozen money moves only by the admins and only to the merchant.
+- Nothing is released by anyone earlier than `holdPeriod` after a notice given while it was there.
+- Everything that had a notice can leave before an upgrade announced after it applies (mainnet: 8 days > 7 days + 1 hour).
+
 ## 13. `WelsentAccessKeyBackup`
 
 `store(owner, blob, signature)` (anyone): `blob.length ≤ 16 384`, the EIP-191 signature over
@@ -698,6 +762,7 @@ their inputs (profile, registry owner, executors registries, paymaster signer, �
 | `WelsentRecoveryModule` | `welsent.recovery-module.v15` | mandate validator, recovery delay |
 | `WelsentRootValidator` | `welsent.root-validator.v13` | mandate validator, recovery module, registry, default delay, minimum delay, unsponsored caps |
 | `WelsentAcquiringEscrow` | `welsent.acquiring-escrow.v9` | owner, operator, `0xff`, admins |
+| `WelsentEscrow` / proxy | `welsent.escrow-implementation.v10` / `welsent.escrow.v10` | `0xff`, delays, origins / implementation, `initialize(owner, operator, admins, threshold)` |
 | `WelsentAccessKeyBackup` | `welsent.access-key-backup.v1` | — |
 
 (Salts are `keccak256` of the strings.) A new version of the mandate validator changes the recovery module's and the
@@ -711,6 +776,7 @@ Profile values in the code:
 | Minimum root delay | 1 h | 5 min |
 | Registry and allowances `DELAY` | 7 days | 1 h |
 | Signing origins | `https://sign.welsent.com` | also `https://sign.welsent.dev`, `http://localhost:5190` |
+| `WelsentEscrow`: minimum hold / notice bucket / upgrade delay | 3 days / 1 h / 8 days | 5 min / 1 min / 1 h |
 | Unsponsored caps, native maxima | per chain, `unsponsoredCaps()`, `nativeMaxes()` | per chain |
 
 `test/DeploymentDelays.t.sol` checks the delays of both profiles. The TRON factory is deployed by
@@ -731,7 +797,7 @@ BASE_SEPOLIA_RPC_URL=<Base Sepolia RPC URL> forge test
 the P-256 verifier's code at `0x…0100`. The TRON wallet is tested on the EVM fork. Without an RPC:
 
 ```bash
-forge test --match-contract 'AcquiringEscrowTest|AccessKeyBackupTest|DeploymentDelaysTest'
+forge test --match-contract 'WelsentEscrow|AcquiringEscrowTest|AccessKeyBackupTest|DeploymentDelaysTest'
 ```
 
 Storage layout of the in-place upgradable `WelsentWallet` (needs `forge`):

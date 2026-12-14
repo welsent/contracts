@@ -13,6 +13,7 @@ On chain:
 | EVM | `WelsentRecoveryModule` | `src/WelsentRecoveryModule.sol` | ERC-7579 executor: recovery of the root key by recovery Passkeys after a delay |
 | EVM | `WelsentSigningWindow` | `src/WelsentSigningWindow.sol` | Library: the WebAuthn origin right after the challenge |
 | EVM, TRON | `WelsentAcquiringEscrow`, `WelsentAcquiringReceiver` | `src/WelsentAcquiringEscrow.sol` | Invoice escrow: a receiver per payment, release to the company and the treasury, refunds |
+| EVM, TRON | `WelsentEscrow`, `WelsentEscrowReceiver`, `WelsentEscrowProxy`, `WelsentQuorumAdmins` | `src/WelsentEscrow.sol`, `src/WelsentQuorumAdmins.sol` | The next escrow, not deployed yet: receivers for many payments, a platform's share, a freeze, a release by anyone after a notice; upgradeable after 8 days |
 | EVM | `WelsentAccessKeyBackup` | `src/WelsentAccessKeyBackup.sol` | Encrypted access keys a Passkey can find on chain |
 | EVM | `WelsentPaymaster`, `WelsentPaymasterProxy` | `src/WelsentPaymaster.sol` | Verifying paymaster: sponsors operations a signer key approved |
 | EVM, TRON | `WelsentRegistry`, `WelsentAllowances`, `WelsentExecutors`, `WelsentAdmins` | `src/Welsent{Registry,Allowances,Executors,Admins}.sol` | Version registry, fee allowances per token, the executors registry, the admin Passkeys shared by escrow and executors |
