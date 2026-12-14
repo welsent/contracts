@@ -1,4 +1,4 @@
-// Deploys WelsentWalletFactory (src/WelsentWallet.sol, built by Foundry into out/) to TRON Nile (mainnet with WELSENT_MAINNET=true, deploy/tron/network.mjs); the deployer
+// Deploys WelsentWalletFactory (src/WelsentWallet.sol, built by deploy/tron/build.mjs) to TRON Nile (mainnet with WELSENT_MAINNET=true, deploy/tron/network.mjs); the deployer
 // DEPLOYER_PRIVATE_KEY_BASE (hex) pays; TronGrid's API key is WALLET__TRONGRID_API_KEY. The constructor takes:
 //  - the implementation's signing window origins (audit/INTERNAL_REVIEW.md X-1) — the testnet set, as MandateValidator's
 //    on EVM (script/WelsentDeployments.sol); with WELSENT_MAINNET=true production's only;
@@ -10,14 +10,13 @@
 //  - WELSENT_EXECUTORS=<T…,T…> — the WelsentExecutors registries (deploy-executors.mjs) its wallets take their executor
 //    from.
 // Prints the factory, its implementation, the init code hash, the arguments and the cost in TRX:
-//   forge build && WELSENT_REGISTRY=<T…> WELSENT_ALLOWANCES=<T…> WELSENT_EXECUTORS=<T…,T…> DEPLOYER_PRIVATE_KEY_BASE=<hex> \
+//   TRON_SOLC=<path> node deploy/tron/build.mjs && WELSENT_REGISTRY=<T…> WELSENT_ALLOWANCES=<T…> WELSENT_EXECUTORS=<T…,T…> DEPLOYER_PRIVATE_KEY_BASE=<hex> \
 //     WALLET__TRONGRID_API_KEY=… node deploy/tron/deploy-wallet-factory.mjs
-import { readFileSync } from 'node:fs';
-import { MAINNET, deployOnce, tronOnProfile } from './network.mjs';
+import { MAINNET, deployOnce, tronOnProfile, tronArtifact } from './network.mjs';
 import { encodeAbiParameters } from 'viem';
 
 const tron = tronOnProfile(process.env.DEPLOYER_PRIVATE_KEY_BASE);
-const artifact = JSON.parse(readFileSync(new URL('../../out/WelsentWallet.sol/WelsentWalletFactory.json', import.meta.url), 'utf8'));
+const artifact = tronArtifact('WelsentWalletFactory');
 const signingOrigins = MAINNET
   ? ['https://sign.welsent.com']
   : ['https://sign.welsent.com', 'https://sign.welsent.dev', 'http://localhost:5190'];
@@ -49,7 +48,7 @@ const encoded = encodeAbiParameters(constructorInputs, [
   executorRegistries.map((registry) => evm(tron.address.toHex(registry))),
 ]);
 const factory = await deployOnce(tron, {
-  label: 'wallet factory', abi: artifact.abi.filter((entry) => entry.type !== 'constructor'), bytecode: artifact.bytecode.object.replace(/^0x/, '') + encoded.slice(2),
+  label: 'wallet factory', abi: artifact.abi.filter((entry) => entry.type !== 'constructor'), bytecode: artifact.bytecode + encoded.slice(2),
 });
 if (!factory) process.exit(0);
 const address = factory.address;

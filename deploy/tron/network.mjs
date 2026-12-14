@@ -1,6 +1,7 @@
 // The network a TRON deploy script runs on and the profile it deploys, from one switch (audit/INTERNAL_REVIEW.md
 // R3-13): WELSENT_MAINNET=true — TRON mainnet (api.trongrid.io) with production's origins and delays, otherwise Nile
 // with the testnets'. The host is never set apart from the profile, so a testnet profile cannot reach mainnet.
+import { readFileSync } from 'node:fs';
 import { TronWeb } from 'tronweb';
 
 export const MAINNET = process.env.WELSENT_MAINNET === 'true';
@@ -8,6 +9,15 @@ export const FULL_HOST = MAINNET ? 'https://api.trongrid.io' : 'https://nile.tro
 
 /** TronGrid's API key: WALLET__TRONGRID_API_KEY, or TRONGRID_API_KEY (Wallet's environment under scripts/env/run.mjs WALLET). */
 export const TRONGRID_API_KEY = process.env.WALLET__TRONGRID_API_KEY || process.env.TRONGRID_API_KEY || '';
+
+/** A contract built by TRON's solc (deploy/tron/build.mjs): its ABI and creation code, hex without 0x. */
+export function tronArtifact(name) {
+  try {
+    return JSON.parse(readFileSync(new URL(`../../out-tron/${name}.json`, import.meta.url), 'utf8'));
+  } catch {
+    throw new Error(`out-tron/${name}.json is missing: run deploy/tron/build.mjs first`);
+  }
+}
 
 /** TronWeb on the profile's network: TronGrid's API key (above), `privateKey` (hex) signing. */
 export function tronOnProfile(privateKey) {
@@ -34,7 +44,7 @@ export function tronOnProfile(privateKey) {
  * that it failed) instead of deploying again. ESTIMATE=1 prints the estimate and sends nothing.
  */
 export async function deployOnce(tron, { label, abi, bytecode }) {
-  const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { existsSync, writeFileSync } = await import('node:fs');
   const { keccak256 } = await import('viem');
   const stateFile = new URL(`./deployed-${MAINNET ? 'mainnet' : 'nile'}.json`, import.meta.url);
   const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : {};

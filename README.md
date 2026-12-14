@@ -57,10 +57,10 @@ contract fails a test; every refusal is checked for its exact error.
 ## Mainnet code from these sources
 
 Every mainnet contract (tag `mainnet-v1`, deployed 2026-11-28) is listed in `artifacts/deployments/mainnet.json`.
-The EVM contracts are verified on Basescan, Arbiscan, BscScan, Polygonscan and Sourcify. TRON and TON explorers
-cannot verify them: Tronscan compiles only with the TRON fork of solc (`tv_0.8.28` builds differ from the deployed code,
-checked 2026-11-29), and the TON verifier (Acton 1.2.1) only with the Tolk it bundles (1.5.0, other code hashes). The
-deployed code is upstream solc 0.8.28 (`foundry.toml`) and Tolk 1.4.2 (`@ton/tolk-js`). Anyone can check it:
+The EVM contracts are verified on Basescan, Arbiscan, BscScan, Polygonscan and Sourcify. Tronscan cannot verify the
+TRON ones: it compiles only with the TRON fork of solc, and they were built by upstream solc (the next ones are built by
+the fork, see below). The TON verifier now offers Tolk 1.4.2, the version used here; the contracts are not verified there
+yet. The deployed code is upstream solc 0.8.28 (`foundry.toml`) and Tolk 1.4.2 (`@ton/tolk-js`). Anyone can check it:
 
 ```bash
 forge build
@@ -70,6 +70,20 @@ npx tsx scripts/reproduce-mainnet.ts   # read-only: TronGrid and toncenter, noth
 TRON — each contract's runtime code against `out/`, byte for byte with the metadata (which commits to every source
 file's hash), immutables masked. TON — each contract's code hash against the compiled one. A TON wallet is checked
 against `artifacts/ton/welsent_wallet-v14.json` once one is deployed.
+
+## TRON build
+
+TRON contracts to deploy are built by TRON's own solc (github.com/tronprotocol/solidity, release `tv_0.8.28`), the only
+one Tronscan verifies:
+
+```bash
+TRON_SOLC=<path to TRON's solc> node deploy/tron/build.mjs   # needs forge, for flattening
+```
+
+It writes `out-tron/<Source>.sol` — one file per source, the one to upload to Tronscan — and the ABI and code the deploy
+scripts send. Tronscan's form: `tron_v0.8.28+commit.9c4253d2`, optimization on, 200 runs, VM version `cancun`, ViaIR no,
+license MIT. The fork emits opcodes an EVM does not know, so Foundry's tests run on the upstream build only; this one can
+be run on a TRON node only.
 
 ## CI
 

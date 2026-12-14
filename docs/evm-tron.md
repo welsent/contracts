@@ -21,8 +21,9 @@ third-party contracts these rely on, is in [`SCOPE.md`](./SCOPE.md).
 | `src/WelsentQuorumAdmins.sol` | `WelsentQuorumAdmins` (abstract, for `WelsentEscrow`) | EVM, TRON |
 | `src/WelsentAccessKeyBackup.sol` | `WelsentAccessKeyBackup` | EVM |
 
-Compiler: solc 0.8.28, `evm_version = cancun`, optimizer 200 runs (`foundry.toml`). The TRON contracts are built by the
-same Foundry build (`out/`).
+Compiler: solc 0.8.28, `evm_version = cancun`, optimizer 200 runs (`foundry.toml`). The deployed TRON
+contracts came from the same Foundry build (`out/`); the next ones are built by TRON's solc 0.8.28 with the same settings
+(`deploy/tron/build.mjs` → `out-tron/`).
 
 ## 1. Overview
 

@@ -8,7 +8,7 @@ const ton = fileURLToPath(new URL('../../ton/', import.meta.url));
 export async function compile(entry: string) {
   const result = await runTolkCompiler({
     entrypointFileName: entry,
-    fsReadCallback: (path) => readFileSync(path.startsWith('jetton/') || /^(welsent_|escrow-|admins)/.test(path) ? `${ton}${path}` : /^v\d+_welsent_wallet\.tolk$/.test(path) ? `${ton}legacy/${path}` : `contracts/${path}`, 'utf8'),
+    fsReadCallback: (path) => readFileSync(path.startsWith('jetton/') || /^(welsent_|merchant|escrow-|admins|quorum-|signing-window)/.test(path) ? `${ton}${path}` : /^v\d+_welsent_wallet\.tolk$/.test(path) ? `${ton}legacy/${path}` : `contracts/${path}`, 'utf8'),
   });
   if (result.status !== 'ok') throw new Error(result.message);
   return result;
