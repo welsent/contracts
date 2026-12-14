@@ -22,6 +22,7 @@ On chain:
 | Solana | `welsent_escrow` | `solana/programs/welsent_escrow` | The invoice escrow program |
 | TON | `welsent_wallet.tolk` | `ton/` | The wallet |
 | TON | `welsent_escrow.tolk`, `welsent_escrow_receiver.tolk`, `escrow-types.tolk` | `ton/` | The invoice escrow and its per-payment receiver |
+| TON | `merchant_escrow.tolk`, `merchant_escrow_receiver.tolk`, `merchant_receiver_start.tolk`, `merchant-escrow-types.tolk`, `quorum-admins.tolk`, `signing-window.tolk` | `ton/` | The next escrow, not deployed yet: the rules of `WelsentEscrow` on TON |
 | TON | `welsent_registry.tolk`, `welsent_executors.tolk`, `admins.tolk` | `ton/` | Version registry, executors registry, admin Passkeys |
 
 Off chain:

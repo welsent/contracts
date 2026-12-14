@@ -9,6 +9,10 @@ text and the code disagree, the code is right.
 | `ton/welsent_escrow.tolk` | Escrow | Invoice payments: forwards the operator's and admins' calls to a per-payment receiver, deploying it |
 | `ton/welsent_escrow_receiver.tolk` | Receiver | Holds one payment (TON or jettons) and moves it only on the escrow's call |
 | `ton/escrow-types.tolk` | — | Messages, terms and storage types shared by the escrow and the receiver |
+| `ton/merchant_escrow.tolk` | Escrow for merchants (not deployed yet) | Receivers for many payments: decides who is calling and passes the action on; admins, owner, upgrade |
+| `ton/merchant_escrow_receiver.tolk` | Its receiver | Holds the money; checks the terms, the caps and the merchant's signature |
+| `ton/merchant_receiver_start.tolk` | The receiver's start code | What a receiver's address is made of; only takes the real code from the escrow |
+| `ton/merchant-escrow-types.tolk`, `quorum-admins.tolk`, `signing-window.tolk` | — | Messages, terms and their checks; admins with a threshold; the signing window check |
 | `ton/admins.tolk` | — | Admin Passkeys shared by the escrow and the executors registry |
 | `ton/welsent_registry.tolk` | Version registry | Wallet code hashes approved after a public delay; lets a wallet take a newer code without the owner's delay |
 | `ton/welsent_executors.tolk` | Executors registry | Names the executor of the wallets linked to it |
@@ -441,6 +445,94 @@ pendingHash, pendingReadyAt)`, `isAdmin(keyHash)`, `receiverAddress(termsHash)`.
 
 513–516 are defined but never thrown.
 
+## 5a. Escrow for merchants: `merchant_escrow.tolk`, `merchant_escrow_receiver.tolk`
+
+Not deployed yet. The rules of `WelsentEscrow` (`docs/evm-tron.md` §12a): terms with a platform's share, releases by the
+operator within caps, a release by anyone `holdPeriod` after a notice, refunds signed by the merchant, a freeze.
+
+### 5a.1 Who decides what
+
+The escrow finds the caller's role and sends `ReceiverCall { version, role, chainId, excessesTo, terms, action }`; the
+receiver obeys only the escrow and checks the rest. The caller's value pays the call, the rest returns to the caller; a
+call the receiver throws on leaves its value at the escrow.
+
+| Message to the escrow | Role | Actions |
+|---|---|---|
+| `0x57e1e101 CallByOperator` | Operator | `Release`, `RefundPayer`, `RefundSigned`, `SendOther` |
+| `0x57e1e102 CallByAnyone` | Anyone | `GiveNotice`, `ReleaseNoticed`, `PayOwed`, `ReleaseCleared`, `PrepareWallet` |
+| `0x57e1e103 CallByAdmins` | Admins, at least 0.25 TON | `Freeze`, `ReleaseFrozen` |
+
+`ReceiverStorage { escrow, termsHash, version, state }`. The address is the hash of `merchant_receiver_start.tolk` and the
+storage with version 0 and no state. The start code takes only `ReceiverUpgrade` from the escrow. `withCode` in a call
+sends the current code ahead of it (0.08 TON, the rest returns): for a receiver without code or with an earlier one. Admin
+calls always do. Without it such a receiver refuses the call (its code: 607; the start code: 63).
+
+### 5a.2 A jetton operation: prove, then pay
+
+A contract cannot read its jetton balance. The receiver sends `amount + frozen + owedTotal` to itself: its jetton wallet
+refuses when there is less, and otherwise notifies it. The notification counts only from the own jetton wallet, with the
+receiver as the initiator and the number of the waiting operation. Then the recipients are paid in one transaction.
+
+- The own jetton wallet's address is asked from the terms' minter once (TEP-89), in the first operation.
+- One operation at a time: a second one ends with 630. No answer for 10 minutes: the next operation takes its place, and
+  a late proof pays nothing. A refused or dropped operation uses up neither `seq` nor a signed refund.
+- A proof is compared with the current `frozen`: a freeze sent meanwhile works at once and stops the payment.
+- A part the own jetton wallet refuses is `owed` to its recipient (`PayOwed`, anyone). A part the recipient's wallet
+  refuses returns to the balance and is free again.
+- Terms without a minter are in TON: no proof, paid at once.
+
+The result is `Finished { queryId, code, seq }` to the caller: 0 — done; 630 busy, 631 another `seq`, 632 the amount, 633 no
+due notice, 634 the balance is smaller or the wallet refused, 635 an earlier notice covers as much.
+
+### 5a.3 Notices
+
+`GiveNotice` records `out` + free by the hour. `ReleaseNoticed` takes the latest due one and releases what has not left
+since: to the payer when the terms name one, otherwise with the shares, Welsent's fee at its cap, no surcharge. There are
+at most as many notices as hours in `holdPeriod`, and each needs new money.
+
+### 5a.4 Signatures
+
+A merchant's refund and a server key's certificate sign the digests of `WelsentEscrow` over TON values: the account id for an
+address, 0 for TON, the cell hash of `Template`. A used refund is kept until it expires (30 days at most). Admin signatures
+are as in section 4, with domain `0x57e1ad21`, over one nonce for all `threshold` admins.
+
+### 5a.5 Changes
+
+Operator — the admins, at once; the owner or the operator only stops it. Admin list — 24 hours after the admins announced it,
+8 days after the owner did. Owner — 24 hours. Code of the escrow and the receivers — the owner announces, anyone applies
+8 days later, the owner or the admins cancel. Windows are 7 days. The testnet (config param 19) has 5 minutes for the
+shortest hold, 1 minute for a notice's bucket, 1 hour for the 8 days.
+
+### 5a.6 Limits
+
+- Anyone can keep a receiver busy for the seconds of one proof at about 0.02 TON a time; the operator repeats its call.
+- The receiver's storage costs about 0.057 TON a year; each operation fills a reserve of 0.05. With `close` the reserve
+  returns, unless payers' TON, frozen or owed money is there. A debt past the network's limit freezes the account.
+- A payer's TON pays the gas of its own message and, when the reserve is spent, the storage.
+- If the issuer takes jettons from the receiver, a notice that covers more than is left fails (634); the operator releases
+  the rest.
+- The escrow needs some TON of its own for storage.
+
+In the sandbox with the reference jetton: the first release with three parts ≈ 0.11 TON (it also deploys the recipients'
+jetton wallets), the next ≈ 0.054, a notice ≈ 0.021.
+
+### 5a.7 Exit codes
+
+| Code | Meaning | Code | Meaning |
+|---|---|---|---|
+| 600 | Receiver: not the escrow | 614 | Refund valid for more than 30 days |
+| 601 | Terms hash mismatch | 615 | Refund already used |
+| 602 | Invalid terms | 616, 617 | Certificate expired; valid for more than 365 days |
+| 603 | Invalid shares | 618 | Not signed in the signing window |
+| 604 | Invalid hold | 619 | Unknown signature scheme |
+| 605 | Refund address not allowed | 620 | `SendOther` of the terms' own asset |
+| 606 | Not this role's action | 621 | More than is frozen |
+| 607 | The receiver's code is not the current one | 640–642 | Not the operator; not the owner; neither |
+| 608 | Call value too small | 643–645 | Nothing announced; not due; expired |
+| 609, 610 | Fee above its cap; surcharge above its cap | 646 | Not the announced owner |
+| 611 | The terms name no payer | 647, 648 | An upgrade is announced; another upgrade |
+| 612 | Not the authority's key | 529, 530 | Number of signatures; the same admin twice |
+
 ## 6. `welsent_registry.tolk` — version registry
 
 ```
@@ -522,7 +614,8 @@ npx tsx deploy/ton/compile.ts welsent_wallet.tolk   # prints BoC size and code h
 Tests build every message with `signing/` (`ton.ts`, `ton-escrow.ts`, `ton-executors.ts`) and check exact exit codes:
 `wallet.test.ts`, `wallet-v12.test.ts` (known recipients), `send-message.test.ts`, `recovery.test.ts`,
 `recovery-v11.test.ts` (recovery above root, exit address, executors registry), `registry.test.ts`, `escrow.test.ts`
-(with the reference jetton). Several start from `ton/legacy/` code and move to the current code by `SetCode`.
+and `merchant-escrow.test.ts` (with the reference jetton; the last builds its messages itself and ends with random
+sequences against a model of the money: `FUZZ_RUNS`, `FUZZ_STEPS`, `FUZZ_SEED`). Several start from `ton/legacy/` code and move to the current code by `SetCode`.
 
 `artifacts/ton/` holds `welsent_wallet-v1.json` … `welsent_wallet-v14.json` (BoC and code hash of every wallet code a
 wallet may run; v13 is `ton/legacy/v13_welsent_wallet.tolk`), `welsent_escrow.json` and `welsent_escrow_receiver.json`.
