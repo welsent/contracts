@@ -711,7 +711,7 @@ notice stays, what left meanwhile is not released twice, and nobody can delay so
 |---|---|---|
 | `release(terms, token, amount, welsentFee, gasSurcharge, seq)` | operator | `seq` is the stored one; `0 < amount ≤ free`; `welsentFee ≤ welsentBps`; `gasSurcharge ≤ maxGasPerRelease` and ≤ 20% of the amount; the platform gets exactly `platformBps`; the merchant the rest |
 | `refundPayer(terms, token, amount, seq)` | operator | only to `refundTo` |
-| `refundSigned(terms, token, to, amount, refundId, validUntil, proof)` | operator | signed by the template's `authority` in the signing window, or by a key it certified there (≤ 365 days); once; never to a recipient of releases; bound terms — only to `refundTo` |
+| `refundSigned(terms, token, to, amount, refundId, validUntil, proof)` | operator | signed by the template's `authority` in the signing window, or by a key it certified there (≤ 365 days); once; never to a recipient of releases or the receiver itself; bound terms — only to `refundTo` |
 | `giveNotice(terms, token)`, `releaseNoticed(terms, token, bucket)` | anyone | above; to `refundTo` whole when bound, otherwise the usual shares with Welsent's fee at its cap and no surcharge |
 | `payOwed(receiver, token, recipient)` | anyone | pays a part that could not be delivered |
 | `freeze`, `releaseFrozen(terms, token, amount, reasonHash, signatures)` | anyone, signed by the admins | `≤ free` / `≤ frozen`; released only to the merchant with the usual shares |
@@ -720,16 +720,31 @@ notice stays, what left meanwhile is not released twice, and nobody can delay so
 
 A token other than `template.token` goes whole, without shares. A platform or treasury that cannot be paid (blocked by the
 token's issuer) is owed its part and does not stop the merchant; a merchant that cannot be paid stops the release. Native
-transfers get 100,000 gas. Only for networks whose native coin is not also an ERC-20 token.
+transfers get 100,000 gas. Only for networks whose native coin is not also an ERC-20 token; the deploy script accepts only
+the mainnets checked for that.
+
+### Limits
+
+- A bound payer that cannot be paid (blocked by the issuer, or a contract that refuses the native coin) stops the notice:
+  only the operator (`release`) or the admins (`freeze`, `releaseFrozen`) can then pay the merchant.
+- After its first release a receiver has code. A native payment with 2,300 gas (a contract's `transfer`) then reverts and
+  stays with the sender; for the native coin use a new `index` after each release.
+- `seq` can be taken by a stranger's due notice before the operator's call, once per such notice; the operator repeats it.
+- Shares are rounded down: a release of a few base units gives the platform nothing. Only the operator chooses the parts.
+- Only plain ERC-20 tokens: a token that calls its recipient lets the platform stop a release.
+- If the issuer destroys a receiver's balance, an earlier notice also covers money that came later.
 
 `authority = keccak256(abi.encode(uint8 scheme, bytes key))`; scheme 1 — P-256, `key = abi.encode(x, y)`. Signed values:
 `keccak256(abi.encode(keccak256("Welsent.EscrowRefund.v1"), chainId, escrow, receiver, token, to, amount, refundId,
 validUntil))` and `keccak256(abi.encode(keccak256("Welsent.EscrowDelegate.v1"), chainId, escrow, templateHash, keyHash,
 validUntil))`.
 
-**`WelsentQuorumAdmins`** works as `WelsentAdmins` (§10) with two differences: an action needs `adminThreshold` signatures
-of different admins over one nonce, and a list announced by the owner waits `UPGRADE_DELAY`, not 24 hours — otherwise a
-stolen owner key would replace the admins who can cancel its upgrade. Domain `keccak256("WelsentEscrowAdmin.v1")`.
+**`WelsentQuorumAdmins`** works as `WelsentAdmins` (§10) with these differences. An action needs `adminThreshold` signatures
+of different admins over one nonce; no two keys of a list have the same `x`. A list announced by the owner waits
+`UPGRADE_DELAY`, not 24 hours — otherwise a stolen owner key would replace the admins who can cancel its upgrade — and a new
+owner waits as long: until then the owner still cancels everything a thief with a copy of the key announced. Applying a list
+raises the nonce: what was signed under the earlier list and threshold is void. `AdminsChangeScheduled` says whether the
+owner announced it. Domain `keccak256("WelsentEscrowAdmin.v1")`.
 
 ### Invariants worth attacking
 
@@ -737,7 +752,9 @@ stolen owner key would replace the admins who can cancel its upgrade. Domain `ke
   `authority` signed.
 - `balance ≥ frozen + owedTotal`; frozen money moves only by the admins and only to the merchant.
 - Nothing is released by anyone earlier than `holdPeriod` after a notice given while it was there.
-- Everything that had a notice can leave before an upgrade announced after it applies (mainnet: 8 days > 7 days + 1 hour).
+- Everything that had a notice can leave before an upgrade announced after it applies (mainnet: 8 days > 7 days + 1 hour),
+  as long as the admins are the real ones. An owner's `AdminsChangeScheduled` or an `OwnerChangeScheduled` nobody expected
+  is therefore the same alarm as `UpgradeProposed`: cancel it, give notices, take no new payments.
 
 ## 13. `WelsentAccessKeyBackup`
 

@@ -17,7 +17,20 @@ abstract contract WelsentEscrowConfig is WelsentDeployments {
         return mainnet() ? (uint256(3 days), uint256(1 hours), uint256(8 days)) : (uint256(5 minutes), uint256(1 minutes), uint256(1 hours));
     }
 
+    /// Mainnets whose native coin is not also an ERC-20 token that moves it: elsewhere (Arc, Celo) one balance under two
+    /// token addresses would pass the shares and the freeze. The native tokens of Polygon (0x…1010) and of OP
+    /// Mainnet (0xdead…0000) only show the balance: their `transfer` refuses. Check a network before adding it.
+    function requireSupportedNetwork() internal view {
+        if (!mainnet()) return;
+        uint256 chain = block.chainid;
+        require(
+            chain == 8453 || chain == 42161 || chain == 56 || chain == 137 || chain == 1 || chain == 43114 || chain == 10,
+            "the escrow is not checked for this network"
+        );
+    }
+
     function newImplementation() internal returns (WelsentEscrow) {
+        requireSupportedNetwork();
         (uint256 minHold, uint256 bucket, uint256 upgradeDelay) = escrowDelays();
         return new WelsentEscrow{salt: ESCROW_IMPLEMENTATION_SALT}(0xff, minHold, bucket, upgradeDelay, signingOrigins());
     }
@@ -29,6 +42,7 @@ abstract contract WelsentEscrowConfig is WelsentDeployments {
 ///     script/DeployWelsentEscrow.s.sol:DeployWelsentEscrow --rpc-url <network> --private-key <deployer> --broadcast
 contract DeployWelsentEscrow is WelsentEscrowConfig {
     function run() external returns (WelsentEscrow escrow) {
+        requireSupportedNetwork();
         bytes32[] memory xs = vm.envBytes32("ADMIN_X", ",");
         bytes32[] memory ys = vm.envBytes32("ADMIN_Y", ",");
         require(xs.length == ys.length, "ADMIN_X and ADMIN_Y differ in length");

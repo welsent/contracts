@@ -10,7 +10,8 @@ import {WebAuthn} from "solady/utils/WebAuthn.sol";
 /// the action, and is used once. The admin list (1..`MAX_ADMINS` keys and the threshold, replaced whole) changes
 /// `ADMIN_DELAY` after the admins announced it, or `_ownerAdminsDelay()` after the owner did: the owner — a cold key — is
 /// only the reserve for the day the admin keys are lost, and its list waits as long as an upgrade, so that a stolen owner
-/// key cannot replace the admins who would cancel its upgrade.
+/// key cannot replace the admins who would cancel its upgrade. A new owner waits as long: until then the owner still
+/// cancels everything a thief with a copy of the key announced.
 abstract contract WelsentQuorumAdmins {
     error OnlyOwner();
     error NothingPending();
@@ -33,12 +34,12 @@ abstract contract WelsentQuorumAdmins {
     /// An admin key (keccak256 of its P-256 `x ‖ y`) added or removed; an admin-signed action used `nonce`.
     event AdminAdded(bytes32 indexed keyHash, bytes32 x, bytes32 y);
     event AdminRemoved(bytes32 indexed keyHash);
-    event AdminsChangeScheduled(bytes32 adminsHash, uint256 readyAt);
+    event AdminsChangeScheduled(bytes32 adminsHash, uint256 readyAt, bool byOwner);
     event AdminsChangeCancelled(bytes32 adminsHash);
     event AdminActionSigned(bytes32 indexed keyHash, uint256 nonce);
     event AdminThresholdChanged(uint256 threshold);
 
-    /// A new owner or admin list takes over this long after it was announced, within `ADMIN_WINDOW`.
+    /// The admins' own list takes over this long after they announced it. Every announced change applies within `ADMIN_WINDOW`.
     uint256 public constant ADMIN_DELAY = 24 hours;
     uint256 public constant ADMIN_WINDOW = 7 days;
     /// At most this many admins (the list is replaced whole).
@@ -83,18 +84,18 @@ abstract contract WelsentQuorumAdmins {
         _setAdmins(admins_, threshold);
     }
 
-    /// How long the owner's admin list waits.
+    /// How long a new owner and the owner's admin list wait.
     function _ownerAdminsDelay() internal view virtual returns (uint256);
 
     /// What an admin's WebAuthn challenge commits to first: the contract kind.
     function _adminDomain() internal pure virtual returns (bytes32);
 
-    /// The owner names a new owner; the new owner takes over `ADMIN_DELAY` later with `acceptOwnership`.
+    /// The owner names a new owner; the new owner takes over `_ownerAdminsDelay()` later with `acceptOwnership`.
     function transferOwnership(address owner_) external {
         if (msg.sender != owner) revert OnlyOwner();
         if (owner_ == address(0)) revert InvalidAddress();
         pendingOwner = owner_;
-        ownerReadyAt = block.timestamp + ADMIN_DELAY;
+        ownerReadyAt = block.timestamp + _ownerAdminsDelay();
         emit OwnerChangeScheduled(owner_, ownerReadyAt);
     }
 
@@ -140,7 +141,8 @@ abstract contract WelsentQuorumAdmins {
         _scheduleAdmins(_adminsHash(admins_, threshold), admins_, threshold, true);
     }
 
-    /// anyone, once due: the announced list replaces the admins.
+    /// anyone, once due: the announced list replaces the admins. A new nonce: what was signed under the earlier list and
+    /// threshold is void.
     function applyAdmins(AdminKey[] calldata admins_, uint256 threshold) external {
         _due(adminsReadyAt);
         if (_adminsHash(admins_, threshold) != pendingAdminsHash) revert AdminsMismatch();
@@ -152,6 +154,7 @@ abstract contract WelsentQuorumAdmins {
             emit AdminRemoved(adminKeyHashes[i]);
         }
         delete adminKeyHashes;
+        adminNonce++;
         _setAdmins(admins_, threshold);
     }
 
@@ -185,20 +188,20 @@ abstract contract WelsentQuorumAdmins {
         pendingAdminsHash = adminsHash;
         adminsReadyAt = block.timestamp + (byOwner ? _ownerAdminsDelay() : ADMIN_DELAY);
         adminsByOwner = byOwner;
-        emit AdminsChangeScheduled(adminsHash, adminsReadyAt);
+        emit AdminsChangeScheduled(adminsHash, adminsReadyAt, byOwner);
     }
 
     function _adminsHash(AdminKey[] calldata admins_, uint256 threshold) private pure returns (bytes32) {
         return keccak256(abi.encode(admins_, threshold));
     }
 
-    /// 1..`MAX_ADMINS` keys, none zero, none twice, a threshold of 1..all of them — checked when a list is announced (and again when it is set).
+    /// 1..`MAX_ADMINS` keys, none zero, no `x` twice (both keys of one `x` belong to one holder), a threshold of 1..all of them — checked when a list is announced (and again when it is set).
     function _checkAdmins(AdminKey[] memory admins_, uint256 threshold) private pure {
         if (admins_.length == 0 || admins_.length > MAX_ADMINS || threshold == 0 || threshold > admins_.length) revert InvalidAdmins();
         for (uint256 i = 0; i < admins_.length; i++) {
             if (admins_[i].x == 0 && admins_[i].y == 0) revert InvalidAdmins();
             for (uint256 j = 0; j < i; j++) {
-                if (admins_[j].x == admins_[i].x && admins_[j].y == admins_[i].y) revert InvalidAdmins();
+                if (admins_[j].x == admins_[i].x) revert InvalidAdmins();
             }
         }
     }

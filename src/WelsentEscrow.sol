@@ -474,7 +474,7 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
         RefundProof calldata proof
     ) external onlyOperator nonReentrant {
         address receiver = receiverOf(terms);
-        if (!_refundable(terms.template, to) || (terms.refundTo != address(0) && to != terms.refundTo)) revert InvalidRefundAddress();
+        if (!_refundable(terms.template, to) || to == receiver || (terms.refundTo != address(0) && to != terms.refundTo)) revert InvalidRefundAddress();
         if (block.timestamp > validUntil) revert RefundExpired();
         bytes32 digest = refundDigest(receiver, token, to, amount, refundId, validUntil);
         if (refundUsed[digest]) revert RefundAlreadyUsed();

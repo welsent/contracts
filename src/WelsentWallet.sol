@@ -88,7 +88,8 @@ interface IWelsentRegistry {
 ///    only for a recipient the wallet has not paid; the funds check rides on the transfer. Creation writes few slots: the
 ///    root key is kept as its hash (`rootKey`; `executeRoot` takes the key), the first signer epoch is implied, the proxy
 ///    keeps its first implementation in its code. `executeMandates` takes its packed data without ABI wrapping (bandwidth).
-///  - **Recovery ranks above root** (every key conflict has a winner in bounded time):
+///  - **Recovery ranks above root** (every key conflict has a winner in bounded time; 2 of 2 excepted: one
+///    of its keys, stolen, cancels every recovery until the root key replaces the pair):
 ///    starting a recovery voids what the root key scheduled (and a proposed exit address) and stops payouts at once; while
 ///    it is pending a signed root operation may only remove a signer, cancel a plan or exit to the exit address — no
 ///    plan runs, no new code; the root key cannot cancel a recovery (`cancelRecovery` takes the recovery keys at the

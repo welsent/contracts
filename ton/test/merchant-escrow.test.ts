@@ -1,5 +1,5 @@
 // ton/merchant_escrow.tolk, merchant_escrow_receiver.tolk and merchant_receiver_start.tolk in the sandbox emulator:
-//   npx tsx ton/test/merchant-escrow.test.ts            (FUZZ_RUNS, FUZZ_STEPS, FUZZ_SEED — the random part)
+//   npx tsx ton/test/merchant-escrow.test.ts            (FUZZ_RUNS, FUZZ_STEPS, FUZZ_SEED, ORDER_RUNS, ORDER_STEPS, ORDER_SEED — the random parts)
 // The jetton is the official Tolk one; a second one refuses transfers to or from chosen owners until a given time, as an
 // issuer's block does. The network's id is mainnet's unless a test switches it.
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto';
@@ -177,7 +177,7 @@ const receiverOf = (t: Terms, from = escrow) => contractAddress(0, receiverInit(
 const release = (seq: number, amount: bigint, fee = 0n, gas = 0n, close = false) =>
   beginCell().storeUint(0x57e1e301, 32).storeUint(seq, 32).storeCoins(amount).storeCoins(fee).storeCoins(gas).storeBit(close).endCell();
 const refundPayer = (seq: number, amount: bigint, close = false) => beginCell().storeUint(0x57e1e302, 32).storeUint(seq, 32).storeCoins(amount).storeBit(close).endCell();
-const sendOther = (wallet: Address | null, amount: bigint, toPayer = false) => beginCell().storeUint(0x57e1e304, 32).storeAddress(wallet).storeCoins(amount).storeBit(toPayer).endCell();
+const sendOther = (wallet: Address | null, amount: bigint, toPayer = false, seq = 0) => beginCell().storeUint(0x57e1e304, 32).storeUint(seq, 32).storeAddress(wallet).storeCoins(amount).storeBit(toPayer).endCell();
 const giveNotice = (amount: bigint) => beginCell().storeUint(0x57e1e305, 32).storeCoins(amount).endCell();
 const releaseNoticed = beginCell().storeUint(0x57e1e306, 32).endCell();
 const payOwed = (to: Address) => beginCell().storeUint(0x57e1e307, 32).storeAddress(to).endCell();
@@ -185,6 +185,8 @@ const releaseCleared = (amount: bigint) => beginCell().storeUint(0x57e1e308, 32)
 const prepareWallet = beginCell().storeUint(0x57e1e309, 32).endCell();
 const freeze = (amount: bigint) => beginCell().storeUint(0x57e1e30a, 32).storeCoins(amount).storeUint(1, 256).endCell();
 const releaseFrozen = (amount: bigint) => beginCell().storeUint(0x57e1e30b, 32).storeCoins(amount).storeUint(1, 256).endCell();
+
+const unfreeze = (amount: bigint) => beginCell().storeUint(0x57e1e30c, 32).storeCoins(amount).storeUint(1, 256).endCell();
 
 const words = (...values: bigint[]) => keccak256(encodeAbiParameters(values.map(() => ({ type: 'uint256' as const })), values));
 const typeHash = (name: string) => BigInt(keccak256(toHex(name)));
@@ -408,6 +410,20 @@ section('release');
   await got();
   await mint(usdt, receiverOf(low), M);
   eq('too little for a next one', await byOperator(low, release(1, M), { value: toNano('0.3') }), 'receiver 608');
+  // The smallest value a release accepts pays every part, also when each recipient's jetton wallet is created by it.
+  const smallest = async (t: T, seq: number, next: () => Promise<unknown>) => {
+    for (let value = toNano('0.3'); ; value += toNano('0.005')) {
+      const code = await byOperator(t, release(seq, 10n * M, 100_000n), { value });
+      if (code !== 'receiver 608') { await next(); return `${code} at ${Number(value) / 1e9}`; }
+    }
+  };
+  const fresh = () => new Address(0, beginCell().storeUint(0xf5e5, 32).storeUint(fresh.next++, 8).endCell().hash());
+  fresh.next = 0;
+  const people = { merchant: fresh(), treasury: fresh(), platform: fresh() };
+  const least = await funded(people, 20n * M);
+  const sums = async () => `${await jettons(usdt, people.merchant)} ${await jettons(usdt, people.treasury)} ${await jettons(usdt, people.platform)}`;
+  ok('the smallest value of a first release', (await smallest(least, 0, async () => eq('pays everyone', await sums(), '8900000 100000 1000000'))).startsWith('0 at'));
+  ok('the smallest value of a next one', (await smallest(least, 1, async () => eq('pays everyone', await sums(), '17800000 200000 2000000'))).startsWith('0 at'));
   eq('a call without the code to a receiver that has none', await byOperator(await funded({}, M), release(0, M), { withCode: false }), 'receiver 63');
 }
 
@@ -715,17 +731,27 @@ section('forged messages');
 section('refused transfers');
 {
   const blockedMerchant = outBlocked[0]!;
-  const t = await funded({ minter: blocking, merchant: blockedMerchant }, 100n * M);
-  eq('the own wallet refuses the merchant\'s part', await byOperator(t, release(0, 10n * M, 100_000n)), '0');
-  await paid('the others are paid', 'treasury 100000, platform 1000000', blocking);
-  eq('the part stays owed', await owedTo(t, blockedMerchant), 8_900_000n);
+  const stopped = await funded({ minter: blocking, merchant: blockedMerchant }, 100n * M);
+  await got(blocking);
+  eq('a notice for later', await byAnyone(stopped, giveNotice(100n * M)), '0');
+  eq('the own wallet refuses the merchant\'s part', await byOperator(stopped, release(0, 10n * M, 100_000n)), '634');
+  await paid('nobody is paid', '', blocking);
+  eq('nothing left', JSON.stringify(Object.values(await state(stopped)).slice(0, 4).map(String)), '["0","0","0","0"]');
+  eq('the next call is not held up', await byOperator(stopped, release(1, 10n * M)), '634');
+
+  // A platform the own wallet refuses to send to.
+  const blockedPlatform = outBlocked[0]!;
+  const t = await funded({ minter: blocking, platform: blockedPlatform }, 100n * M);
+  eq('the own wallet refuses the platform\'s part', await byOperator(t, release(0, 10n * M, 100_000n)), '0');
+  await paid('the others are paid', 'merchant 8900000, treasury 100000', blocking);
+  eq('the part stays owed', await owedTo(t, blockedPlatform), M);
   eq('a proof counts it as not free', await byOperator(t, release(1, 90n * M + 1n)), '634');
-  eq('paying it while it is still refused', await byAnyone(t, payOwed(blockedMerchant)), '0');
-  eq('it is owed again', await owedTo(t, blockedMerchant), 8_900_000n);
+  eq('paying it while it is still refused', await byAnyone(t, payOwed(blockedPlatform)), '0');
+  eq('it is owed again', await owedTo(t, blockedPlatform), M);
   eq('nothing is owed to a stranger', await byAnyone(t, payOwed(stranger.address)), '632');
   eq('another release', await byOperator(t, release(1, 10n * M)), '0');
-  eq('adds to it', await owedTo(t, blockedMerchant), 17_900_000n);
-  eq('the total too', (await state(t)).owed, 17_900_000n);
+  eq('adds to it', await owedTo(t, blockedPlatform), 2n * M);
+  eq('the total too', (await state(t)).owed, 2n * M);
   eq('a notice leaves it out', await byAnyone(t, giveNotice(80n * M + 1n)), '634');
   eq('and takes the rest', await byAnyone(t, giveNotice(80n * M)), '0');
 
@@ -734,19 +760,42 @@ section('refused transfers');
   eq('a refund the own wallet refuses', await byOperator(bound, refundPayer(0, 10n * M)), '0');
   eq('stays owed to the payer', await owedTo(bound, blockedPayer), 10n * M);
 
+  // The merchant's wallet refuses: the part comes back without a word. No shares are charged, however often it is tried.
   const refusing = await funded({ minter: blocking, merchant: inBlocked }, 100n * M);
   await got(blocking);
-  eq('the merchant\'s wallet refuses', await byOperator(refusing, release(0, 10n * M)), '0');
-  await paid('the platform is paid', 'platform 1000000', blocking);
-  eq('the part is back on the balance', await jettons(blocking, receiverOf(refusing)), 99n * M);
-  eq('and free again', await byOperator(refusing, release(1, 99n * M)), '0');
-  await got(blocking);
+  eq('a notice of it all', await byAnyone(refusing, giveNotice(100n * M)), '0');
+  eq('the merchant\'s wallet refuses', await byOperator(refusing, release(0, 10n * M, 100_000n)), 'waits');
+  eq('the next operation waits for the answer', await byOperator(refusing, release(1, M)), '630');
+  const ownWallet = await walletOf(blocking, receiverOf(refusing));
+  for (let number = 0n; number < 10n; number += 1n) {
+    const proof = beginCell().storeUint(0x7362d09c, 32).storeUint(number << 3n, 64).storeCoins(10n * M).storeAddress(receiverOf(refusing)).storeBit(false).endCell();
+    await chain.sendMessage({ info: { type: 'internal', ihrDisabled: true, bounce: true, bounced: false, src: ownWallet, dest: receiverOf(refusing), value: { coins: toNano('0.5') }, ihrFee: 0n, forwardFee: 0n, createdLt: 0n, createdAt: 0 }, body: proof });
+  }
+  ok('a second proof of the same operation pays nothing', (await state(refusing)).waits && (await state(refusing)).out === 10n * M && (await state(refusing)).seq === 1);
+  later(10 * MINUTE);
+  const round = async () => { for (let i = 0; i < 5; i += 1) { await byAnyone(refusing, giveNotice(100n * M)); later(HOLD + 2 * HOUR); await byAnyone(refusing, releaseNoticed); later(10 * MINUTE); } };
+  await round();
+  await paid('no shares in six attempts', '', blocking);
+  eq('all the money is here', await jettons(blocking, receiverOf(refusing)), 100n * M);
+  const taken = async (from: SandboxContract<TreasuryContract>, number: bigint) => from.send({ to: receiverOf(refusing), value: toNano('0.1'), body: beginCell().storeUint(0xd53276db, 32).storeUint(number, 64).endCell() });
+  await byOperator(refusing, release((await state(refusing)).seq, 10n * M, 100_000n));
+  for (let number = 0n; number < 200n; number += 1n) await taken(stranger, number);
+  ok('a stranger does not answer for the merchant\'s wallet', (await state(refusing)).waits);
+  await paid('and nobody is paid', '', blocking);
+  later(10 * MINUTE);
 
   const now = chain.now!;
   chain.now = UNBLOCK;
-  eq('after the block', await byAnyone(t, payOwed(blockedMerchant)), '0');
-  eq('the whole debt is paid', await jettons(blocking, blockedMerchant), 17_900_000n);
-  eq('once', await byAnyone(t, payOwed(blockedMerchant)), '632');
+  eq('after the block', await byAnyone(t, payOwed(blockedPlatform)), '0');
+  eq('the whole debt is paid', await jettons(blocking, blockedPlatform), 2n * M);
+  eq('once', await byAnyone(t, payOwed(blockedPlatform)), '632');
+  eq('the stopped release by its old notice', await byAnyone(stopped, releaseNoticed), '0');
+  eq('whole', await jettons(blocking, blockedMerchant), 2n * M + 89n * M);
+  await got(blocking);
+  eq('the refused one', await byOperator(refusing, release((await state(refusing)).seq, 100n * M)), '0');
+  await paid('with the shares once', 'platform 10000000', blocking);
+  eq('and the merchant', await jettons(blocking, inBlocked), 90n * M);
+  eq('nothing is left', await jettons(blocking, receiverOf(refusing)), 0n);
   eq('the payer too', await byAnyone(bound, payOwed(blockedPayer)), '0');
   eq('in full', await jettons(blocking, blockedPayer), 10n * M);
   ok('time goes on', chain.now! > now);
@@ -763,16 +812,17 @@ section('other tokens and TON');
   eq('never the terms\' own jetton', await byOperator(t, sendOther(await walletOf(usdt, to), M)), 'receiver 620');
   eq('another jetton', await byOperator(t, sendOther(await walletOf(other, to), 5n * M)), '0');
   await paid('whole to the merchant', 'merchant 5000000', other);
+  eq('the same call again', await byOperator(t, sendOther(await walletOf(other, to), 5n * M)), '631');
   eq('no payer is bound', await byOperator(t, sendOther(await walletOf(other, to), M, true)), 'receiver 611');
   await payer.send({ to, value: toNano('3'), bounce: false });
   eq('TON held is the payer\'s', near(await tonHeld(t), '3'), true);
   const before = await tonOf(merchant);
-  eq('a release does not spend it', await byOperator(t, release(0, 10n * M, 0n, 0n, true)), '0');
+  eq('a release does not spend it', await byOperator(t, release(1, 10n * M, 0n, 0n, true)), '0');
   eq('nor sweeps it when closing', near(await tonHeld(t), '3'), true);
   await got();
-  eq('TON sent by mistake', await byOperator(t, sendOther(null, toNano('2.9'))), '0');
+  eq('TON sent by mistake', await byOperator(t, sendOther(null, toNano('2.9'), false, 2)), '0');
   ok('whole to the merchant', near(await tonOf(merchant) - before, '2.9'));
-  eq('not more than there is', await byOperator(t, sendOther(null, toNano('2.9'))), '632');
+  eq('not more than there is', await byOperator(t, sendOther(null, toNano('2.9'), false, 3)), '632');
 
   const bound = await funded({ mode: 1, refundTo: buyer }, M);
   await mint(other, receiverOf(bound), 4n * M);
@@ -797,7 +847,7 @@ section('invoices in TON');
   const held = await tonHeld(t);
   ok('the rest is untouched', held > toNano('4.999') && held <= toNano('5'));
   eq('more than there is', await byOperator(t, release(1, toNano('5.1'))), '632');
-  eq('its own TON is not another asset', await byOperator(t, sendOther(null, M)), 'receiver 620');
+  eq('its own TON is not another asset', await byOperator(t, sendOther(null, M, false, 1)), 'receiver 620');
   eq('notice', await byAnyone(t, giveNotice(0n)), '0');
   await payer.send({ to, value: toNano('2'), bounce: false });
   eq('freeze of 1', await byAdmins(t, freeze(toNano('1'))), '0');
@@ -944,12 +994,13 @@ const shared = await deployEscrow([a, b, c], 2);
   const setOwner = message(0x57e1e10a).storeAddress(payer.address).endCell();
   eq('a stranger does not change the owner', await atEscrow(stranger, setOwner), 641);
   eq('the owner announces another', await atEscrow(owner, setOwner, shared), 0);
+  later(8 * DAY - 1);
   eq('not yet', await atEscrow(payer, message(0x57e1e10b).endCell(), shared), 644);
-  eq('cancelled', await atEscrow(owner, message(0x57e1e10c).endCell(), shared), 0);
-  later(DAY);
+  eq('the owner cancels it until then', await atEscrow(owner, message(0x57e1e10c).endCell(), shared), 0);
+  later(1);
   eq('gone', await atEscrow(payer, message(0x57e1e10b).endCell(), shared), 646);
   await atEscrow(owner, setOwner, shared);
-  later(DAY);
+  later(8 * DAY);
   eq('only the announced one', await atEscrow(stranger, message(0x57e1e10b).endCell(), shared), 646);
   eq('accepted', await atEscrow(payer, message(0x57e1e10b).endCell(), shared), 0);
   eq('the owner', (await chain.provider(shared).get('escrowOwner', [])).stack.readAddress().toString(), payer.address.toString());
@@ -1041,6 +1092,59 @@ section('costs');
 }
 
 // ======================================================================================================================
+section('limits of strangers and admins');
+{
+  // A frozen receiver that does not know its wallets yet: an absurd notice does not occupy it.
+  const t = await funded({}, 100n * M);
+  eq('a freeze first of all', await byAdmins(t, freeze(1n)), '0');
+  for (const amount of [(1n << 120n) - 1n, (1n << 100n) + 1n]) eq('an absurd notice ends at once', await byAnyone(t, giveNotice(amount)), '632');
+  eq('the largest one too', await byAnyone(t, giveNotice(1n << 100n)), '634');
+  eq('and the operator pays', await byOperator(t, release(0, 50n * M)), '0');
+  eq('an absurd freeze', await byAdmins(t, freeze((1n << 100n))), 'receiver 622');
+  eq('an empty freeze', await byAdmins(t, freeze(0n)), 'receiver 622');
+
+  // A freeze that came after the money had left.
+  const late = await funded({ mode: 1, refundTo: buyer }, 100n * M);
+  await byAnyone(late, giveNotice(100n * M));
+  await byOperator(late, release(0, 100n * M));
+  eq('a late freeze', await byAdmins(late, freeze(100n * M)), '0');
+  eq('cleared by mistake', await byAdmins(late, releaseFrozen(60n * M)), '0');
+  eq('not more than is frozen', await byAdmins(late, unfreeze(100n * M + 1n)), 'receiver 621');
+  eq('only the admins', await byOperator(late, unfreeze(M)), 'receiver 606');
+  eq('taken back', await byAdmins(late, unfreeze(100n * M)), '0');
+  const back = await state(late);
+  ok('as if it had not been', back.out === 100n * M && back.frozen === 0n && back.cleared === 0n);
+  await mint(usdt, receiverOf(late), 100n * M);
+  eq('the next payment is not released as cleared', await byAnyone(late, releaseCleared(100n * M)), '632');
+  later(HOLD + 2 * HOUR);
+  eq('nor by the old notice', await byAnyone(late, releaseNoticed), '633');
+  eq('it can be refunded', await byOperator(late, refundPayer(1, 100n * M)), '0');
+
+  // The payers' TON never fills the storage reserve.
+  const ton = terms({ minter: null });
+  await payer.send({ to: receiverOf(ton), value: toNano('1'), bounce: false });
+  eq('a call with 0.1 TON, the code included', await byAnyone(ton, releaseNoticed, { value: toNano('0.1') }), 'receiver 608');
+  eq('a call that pays for itself', await byAnyone(ton, releaseNoticed, { value: toNano('0.2') }), '633');
+  for (const value of ['0.05', '0.09']) eq(`then one with ${value}`, await byAnyone(ton, releaseNoticed, { value: toNano(value) }), 'receiver 608');
+  ok('the payer\'s TON is whole', near(await tonHeld(ton), '1'));
+  eq('and is released', await byOperator(ton, release(0, toNano('0.999'))), '0');
+
+  // Admin lists.
+  const list = (keys: Key[], n: number) => message(0x57e1e107).storeRef(quorumCell(keys, n)).storeMaybeRef(null).endCell();
+  const [a, b, c] = [passkey(), passkey(), passkey()];
+  const at = await deployEscrow([a, b, c], 2);
+  eq('one Passkey under two y', await atEscrow(owner, list([a, { ...a, y: a.y + 2n }], 2), at), 525);
+  eq('the mirrored key', await atEscrow(owner, list([a, b, { ...a, y: a.y ^ 1n }], 2), at), 525);
+  const name = cellHash(beginCell().storeUint(0x57e1ad23, 32).storeAddress(stranger.address).endCell());
+  const one = message(0x57e1e105).storeAddress(stranger.address).storeRef(await signatures([a], name, { at, validUntil: chain.now! + 30 * DAY })).endCell();
+  eq('one signature of two', await atEscrow(stranger, one, at), 529);
+  eq('a list with a lower threshold', await atEscrow(owner, list([a], 1), at), 0);
+  later(8 * DAY);
+  eq('applies', await atEscrow(stranger, apply(quorumCell([a], 1)), at), 0);
+  eq('the earlier signature is void', await atEscrow(stranger, one, at), 523);
+}
+
+// ======================================================================================================================
 section('random sequences');
 {
   // A model of the money: every unit that came is either with a recipient, owed, frozen or free; nothing leaves without
@@ -1055,21 +1159,21 @@ section('random sequences');
   for (let run = 0; run < runs && bad === null; run += 1) {
     const bound = random(3) === 0;
     const jetton = random(2) === 0 ? usdt : alwaysBlocking;
-    const shop = jetton.equals(alwaysBlocking) ? outBlocked[0]! : merchant;
-    const t = terms({ minter: jetton, merchant: shop, welsentBps: random(201), platformBps: 1 + random(5000), maxGas: 10_000n, ...(bound ? { mode: 1, refundTo: buyer } : {}) });
+    const shop = jetton.equals(alwaysBlocking) ? outBlocked[0]! : platform; // the platform, owed its parts under the blocking jetton
+    const t = terms({ minter: jetton, platform: shop, welsentBps: random(201), platformBps: 1 + random(5000), maxGas: 10_000n, ...(bound ? { mode: 1, refundTo: buyer } : {}) });
     const to = receiverOf(t);
     const bps = BigInt(t.input.welsentBps);
     let arrived = 0n; let out = 0n; let frozen = 0n; let cleared = 0n; let seq = 0;
     const notices: { at: number; total: bigint }[] = [];
-    const start = { shop: await jettons(jetton, shop), treasury: await jettons(jetton, treasury), platform: await jettons(jetton, platform), buyer: await jettons(jetton, buyer) };
-    const want = { shop: 0n, treasury: 0n, platform: 0n, buyer: 0n };
+    const start = { shop: await jettons(jetton, shop), treasury: await jettons(jetton, treasury), merchant: await jettons(jetton, merchant), buyer: await jettons(jetton, buyer) };
+    const want = { shop: 0n, treasury: 0n, merchant: 0n, buyer: 0n };
     const split = (amount: bigint, fee: bigint) => {
       const share = (amount * BigInt(t.input.platformBps)) / 10_000n;
-      want.platform += share; want.treasury += fee; want.shop += amount - share - fee;
+      want.shop += share; want.treasury += fee; want.merchant += amount - share - fee;
     };
     for (let step = 0; step < stepsPerRun && bad === null; step += 1) {
       const free = arrived > out ? arrived - out : 0n;
-      const kind = random(10);
+      const kind = random(11);
       let name: string; let code: string; let expected: string;
       if (kind <= 1) {
         const amount = BigInt(1 + random(50_000_000));
@@ -1107,13 +1211,17 @@ section('random sequences');
         }
       } else if (kind === 7) {
         const amount = random(5) === 0 ? free + BigInt(random(5_000_000)) : part(free / 4n);
-        name = 'freeze'; code = await byAdmins(t, freeze(amount)); expected = '0';
+        name = 'freeze'; code = await byAdmins(t, freeze(amount)); expected = amount === 0n ? 'receiver 622' : '0';
         frozen += amount; out += amount;
       } else if (kind === 8) {
         const amount = part(frozen - cleared);
         if (amount > 0n && amount <= frozen - cleared) { await byAdmins(t, releaseFrozen(amount)); cleared += amount; }
         name = 'cleared'; code = await byAnyone(t, releaseCleared(cleared)); expected = cleared === 0n ? '632' : cleared > arrived - out + frozen ? '634' : '0';
         if (expected === '0') { split(cleared, (cleared * bps) / 10_000n); frozen -= cleared; cleared = 0n; seq += 1; }
+      } else if (kind === 9) {
+        const amount = part(frozen);
+        name = 'unfreeze'; code = await byAdmins(t, unfreeze(amount)); expected = amount === 0n || amount > frozen ? 'receiver 621' : '0';
+        if (expected === '0') { frozen -= amount; out -= amount; if (cleared > frozen) cleared = frozen; }
       } else {
         later(random(5 * DAY)); name = 'wait'; code = expected = '0';
       }
@@ -1123,13 +1231,150 @@ section('random sequences');
       const real = await state(t);
       const owed = await owedTo(t, shop);
       const balance = await jettons(jetton, to);
-      const moved = { shop: await jettons(jetton, shop) - start.shop, treasury: await jettons(jetton, treasury) - start.treasury, platform: await jettons(jetton, platform) - start.platform, buyer: await jettons(jetton, buyer) - start.buyer };
+      const moved = { shop: await jettons(jetton, shop) - start.shop, treasury: await jettons(jetton, treasury) - start.treasury, merchant: await jettons(jetton, merchant) - start.merchant, buyer: await jettons(jetton, buyer) - start.buyer };
       if (real.out !== out || real.frozen !== frozen || real.cleared !== cleared || real.seq !== seq || real.waits || real.owed !== owed) bad = `run ${run} step ${step}: ${name}: the receiver's numbers differ`;
       else if (balance !== arrived - out + frozen + owed) bad = `run ${run} step ${step}: ${name}: the balance is ${balance}, want ${arrived - out + frozen + owed}`;
-      else if (moved.shop + owed !== want.shop || moved.treasury !== want.treasury || moved.platform !== want.platform || moved.buyer !== want.buyer) bad = `run ${run} step ${step}: ${name}: the recipients differ`;
+      else if (moved.shop + owed !== want.shop || moved.treasury !== want.treasury || moved.merchant !== want.merchant || moved.buyer !== want.buyer) bad = `run ${run} step ${step}: ${name}: the recipients differ`;
     }
   }
   ok(bad ?? `${runs} sequences of ${stepsPerRun} steps agree with the model (${Object.entries(counts).map(([name, count]) => `${name}: ${count}`).join(', ')})`, bad === null);
+}
+
+// ======================================================================================================================
+section('messages in any order');
+{
+  // Messages of different pairs of accounts are delivered in any order, those of one pair in the order they were sent; time
+  // runs meanwhile, past the 10-minute limit too. An observer sees only the transfers and the arrivals.
+  let seed = Number(process.env.ORDER_SEED ?? 1); const RUNS = Number(process.env.ORDER_RUNS ?? 10); const STEPS = Number(process.env.ORDER_STEPS ?? 60);
+  const forged = new Set<Message>();
+  const rnd = (n: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor((seed / 2 ** 32) * n); };
+  const part = (x: bigint) => (x <= 0n ? 1n : (x * BigInt(1 + rnd(1000))) / 1000n + 1n);
+  const key = (m: Message) => `${m.info.src}>${m.info.dest}`;
+  const stats: Record<string, number> = {};
+  let bad = 0;
+  for (let run = 0; run < RUNS; run += 1) {
+    const bound = rnd(3) === 0;
+    const t = terms({ minter: usdt, welsentBps: rnd(201), platformBps: 1 + rnd(5000), maxGas: 1_000_000n, ...(bound ? { mode: 1, refundTo: buyer } : {}) });
+    const to = receiverOf(t); const own = await walletOf(usdt, to); const answering = await walletOf(usdt, merchant);
+    const tag = (o: object) => ({ run, ...o });
+    const fail = (why: string, o: object = {}) => { bad += 1; console.log('BAD', why, JSON.stringify(tag(o), (_, v) => (typeof v === 'bigint' ? v.toString() : v))); };
+    if (rnd(2)) await byAnyone(t, prepareWallet); else await byAnyone(t, releaseNoticed);
+    const start = new Map<string, bigint>();
+    const who = { merchant, treasury, platform, buyer } as Record<string, Address>;
+    for (const [n, a] of Object.entries(who)) start.set(n, await jettons(usdt, a));
+    let queue: Message[] = []; let open: { total: bigint; merchant: bigint } | null = null;
+    const arrivals: { at: number; amount: bigint }[] = []; let left = 0n; let frozenTotal = 0n; let frozen = 0n; let over = false;
+    const refunds = new Map<string, number>(); const sentRefunds: { cell: Cell; amount: bigint }[] = [];
+    const releasesBySeq = new Map<number, number>();
+    let seqSeen = 0; let balance = 0n;
+    const push = (from: Address, body: Cell, value = toNano('0.7')) => queue.push({ info: { type: 'internal', ihrDisabled: true, bounce: true, bounced: false, src: from, dest: escrow, value: { coins: value }, ihrFee: 0n, forwardFee: 0n, createdLt: 0n, createdAt: 0 }, body });
+    const call = (op: number, action: Cell) => beginCell().storeUint(op, 32).storeUint(7, 64).storeBit(rnd(6) === 0).storeRef(t.cell).storeRef(action).endCell();
+    const deliver = async () => {
+      const pairs = [...new Set(queue.map(key))]; if (!pairs.length) return false;
+      if (rnd(40) === 0) later(rnd(900));
+      const pick = pairs[rnd(pairs.length)]!; const i = queue.findIndex((m) => key(m) === pick); const m = queue.splice(i, 1)[0]!;
+      const dest = m.info.dest as Address; const atReceiver = dest.equals(to);
+      const before = atReceiver ? await state(t) : null;
+      const tx = await (await chain.getContract(dest)).receiveMessage(m);
+      const outs = [...tx.outMessages.values()].filter((x) => x.info.type === 'internal'); queue.push(...outs);
+      if (!atReceiver) return true;
+      const d = tx.description as any;
+      if (d.computePhase?.type === 'vm' && d.computePhase.exitCode !== 0 && !m.info.bounced) stats[`throw ${d.computePhase.exitCode}`] = (stats[`throw ${d.computePhase.exitCode}`] ?? 0) + 1;
+      if (d.actionPhase && !d.actionPhase.success) fail('action phase', { code: d.actionPhase.resultCode });
+      const after = await state(t);
+      // What this transaction told the own jetton wallet to do.
+      let paid = 0n; const legs: Record<string, bigint> = {};
+      for (const x of outs) {
+        const s = x.body.beginParse(); if (!(x.info.dest as Address).equals(own) || s.remainingBits < 96 || s.loadUint(32) !== 0x0f8a7ea5) continue;
+        const q = s.loadUintBig(64); const amount = s.loadCoins(); const r = s.loadAddress();
+        if (r.equals(to)) { if ((q & 7n) !== 0n) fail('self leg'); continue; }
+        const name = Object.entries(who).find(([, a]) => a.equals(r))?.[0];
+        if (!name) { fail('E1: stranger paid', { r: r.toString() }); continue; }
+        legs[name] = (legs[name] ?? 0n) + amount; paid += amount;
+      }
+      const froze = (() => { const s = m.body.beginParse(); if (m.info.bounced || s.remainingBits < 32 || s.loadUint(32) !== 0x57e1e201 || d.computePhase.exitCode !== 0) return 0n; const a = m.body.refs[1]!.beginParse(); return a.loadUint(32) === 0x57e1e30a ? a.loadCoins() : 0n; })();
+      const moved = after.out - before!.out - froze;
+      // A release in two steps: the merchant's part, later both shares; what `out` or `frozen` moved by is the whole.
+      if (paid > 0n && !legs.buyer && !legs.merchant) {
+        if (!open) fail('shares without a merchant part', legs); else {
+          const share = open.total * BigInt(t.input.platformBps) / 10000n;
+          if ((legs.platform ?? 0n) !== share || (legs.treasury ?? 0n) !== open.total - share - open.merchant) fail('E3 shares', { ...legs, ...open });
+          if (after.seq !== before!.seq || after.out !== before!.out) fail('shares move the books');
+          if (forged.has(m)) fail('shares on a forged answer');
+          open = null; stats.sharesPaid = (stats.sharesPaid ?? 0) + 1;
+        }
+      } else if (paid === 0n && moved < 0n) {
+        // Expired without an answer: the shares never left.
+        if (!open || -moved !== open.total - open.merchant) fail('out fell', { by: -moved, open }); else { left -= open.total - open.merchant; open = null; stats.expiredShares = (stats.expiredShares ?? 0) + 1; }
+      } else if (paid > 0n) {
+        const cleared = before!.frozen > after.frozen; const outDelta = after.out - before!.out; const total = cleared ? before!.frozen - after.frozen : legs.merchant ? outDelta : paid;
+        if (legs.merchant) { if (Object.keys(legs).length !== 1) fail('shares together with the merchant', legs); if (open) fail('two open releases', { ...open }); open = total > legs.merchant ? { total, merchant: legs.merchant } : null; }
+        if (after.seq !== before!.seq + 1) fail('seq', { before: before!.seq, after: after.seq });
+        if (legs.buyer) { if (Object.keys(legs).length !== 1) fail('refund with shares', legs); } else {
+          const share = total * BigInt(t.input.platformBps) / 10000n; const cap = total * BigInt(t.input.welsentBps) / 10000n;
+          if (total - legs.merchant! - share > cap + (total / 5n < 1_000_000n ? total / 5n : 1_000_000n)) fail('E3 treasury', { ...legs, cap, total });
+        }
+        if (cleared) { frozen -= total; } else {
+          left += total;
+          const msg = m as any; void msg;
+          stats[lastKind(after.out - before!.out)] = (stats[lastKind(0n)] ?? 0) + 1;
+        }
+        const arrived = arrivals.reduce((s, a) => s + a.amount, 0n);
+        if (left + frozenTotal > arrived && !over) fail('more left than arrived', { left, frozenTotal, arrived });
+        if (!over && arrived - left - (frozenTotal - frozen) < frozen) fail('E6 frozen touched');
+        if (pendingNoticed.has(waitingId)) { const old = arrivals.filter((a) => a.at <= chain.now! - HOLD).reduce((s, a) => s + a.amount, 0n); if (!cleared && left + frozenTotal > old && !over) fail('E5 too early', { left, frozenTotal, old }); stats.noticedPaid = (stats.noticedPaid ?? 0) + 1; }
+        if (cleared && !over && frozen < 0n) fail('cleared more than frozen');
+      }
+      // Which operation waits now: the call delivered here.
+      const s = m.body.beginParse();
+      if (!m.info.bounced && s.remainingBits >= 32) {
+        const op = s.loadUint(32);
+        if (op === 0x57e1e201 && d.computePhase.exitCode === 0) {
+          const act = m.body.refs[1]!.beginParse().loadUint(32);
+          if (outs.some((x) => (x.info.dest as Address).equals(own) )) { waitingId += 1; if (act === 0x57e1e306) pendingNoticed.add(waitingId); }
+          if (act === 0x57e1e30a) { const a = m.body.refs[1]!.beginParse().skip(32).loadCoins(); frozen += a; frozenTotal += a; const arrived = arrivals.reduce((x, y) => x + y.amount, 0n); if (left + frozenTotal > arrived) over = true; stats.freeze = (stats.freeze ?? 0) + 1; }
+        }
+      }
+      return true;
+    };
+    let waitingId = 0; const pendingNoticed = new Set<number>(); const lastKind = (_: bigint) => 'paid';
+    const drain = async () => { let n = 0; while (await deliver()) if (++n > 5000) { fail('endless'); break; } };
+    for (let step = 0; step < STEPS; step += 1) {
+      const arrived = arrivals.reduce((s, a) => s + a.amount, 0n); const free = arrived - left - frozenTotal; const seq = (await state(t)).seq;
+      const k = rnd(15);
+      if (k <= 1) { const a = BigInt(1 + rnd(50_000_000)); await mint(usdt, to, a); arrivals.push({ at: chain.now!, amount: a }); }
+      else if (k <= 3) { const a = rnd(3) ? (free > 0n ? free : 1n) : part(free); const b = call(0x57e1e101, release(seq, a, a * BigInt(t.input.welsentBps) / 10000n, a / 5n < 1_000_000n ? a / 5n : 1_000_000n, rnd(5) === 0)); for (let i = 0; i <= rnd(3); i += 1) push(operator.address, b); }
+      else if (k === 4) { const a = part(free); const c = refundSigned(t, { to: buyer, amount: a, validUntil: chain.now! + HOUR * 5 }); sentRefunds.push({ cell: c, amount: a }); push(operator.address, call(0x57e1e101, c)); if (rnd(2)) push(operator.address, call(0x57e1e101, c)); }
+      else if (k === 5 && sentRefunds.length) push(operator.address, call(0x57e1e101, sentRefunds[rnd(sentRefunds.length)]!.cell));
+      else if (k <= 7) push(stranger.address, call(0x57e1e102, giveNotice(rnd(2) ? (free > 0n ? free : 1n) : part(free))));
+      else if (k <= 9) push(payer.address, call(0x57e1e102, releaseNoticed));
+      else if (k === 10) { const a = rnd(6) ? part(free / 3n) : part(free - 1n); const act = freeze(a); push(stranger.address, beginCell().storeUint(0x57e1e103, 32).storeUint(7, 64).storeRef(t.cell).storeRef(act).storeRef(await signatures([admin], receiverAction(t, act))).endCell()); }
+      else if (k === 11) { const s = await state(t); if (s.frozen > s.cleared) { const act = releaseFrozen((s.frozen - s.cleared + 1n) / 2n); push(stranger.address, beginCell().storeUint(0x57e1e103, 32).storeUint(7, 64).storeRef(t.cell).storeRef(act).storeRef(await signatures([admin], receiverAction(t, act))).endCell()); } push(stranger.address, call(0x57e1e102, releaseCleared(part((await state(t)).cleared)))); }
+      else if (k === 12) later([rnd(1200), rnd(1200), rnd(3 * DAY), HOLD + HOUR][rnd(4)]!);
+      else if (k === 13) push(operator.address, call(0x57e1e101, bound ? refundPayer(seq, part(free)) : sendOther(own, M, false, seq)));
+      else push(stranger.address, beginCell().storeUint(0x57e1e104, 32).storeUint(0, 64).storeBuffer(t.cell.hash()).endCell());
+      if (rnd(2)) {
+        // Answers about other transfers from the merchant's wallet, and any from a stranger.
+        const real = rnd(2) === 0; const number = BigInt(rnd(STEPS * 2)) * 8n + (real ? [0n, 2n, 3n, 4n, 6n][rnd(5)]! : 1n);
+        const m: Message = { info: { type: 'internal', ihrDisabled: true, bounce: false, bounced: false, src: real ? answering : stranger.address, dest: to, value: { coins: toNano('0.05') }, ihrFee: 0n, forwardFee: 0n, createdLt: 0n, createdAt: 0 }, body: beginCell().storeUint(0xd53276db, 32).storeUint(number, 64).endCell() };
+        forged.add(m); queue.push(m);
+      }
+      const n = rnd(7); for (let i = 0; i < n; i += 1) await deliver();
+      if (rnd(8) === 0) await drain();
+    }
+    await drain();
+    const gone: Record<string, bigint> = {}; let sum = 0n;
+    for (const [n, a] of Object.entries(who)) { gone[n] = await jettons(usdt, a) - start.get(n)!; sum += gone[n]!; }
+    balance = await jettons(usdt, to); const arrived = arrivals.reduce((s, a) => s + a.amount, 0n); const s = await state(t);
+    if (sum + balance !== arrived) fail('conservation', { sum, balance, arrived });
+    if (s.out !== left + frozenTotal || s.frozen !== frozen || s.owed !== 0n) fail('books', { out: s.out, left, frozenTotal, frozen, f: s.frozen });
+    if (!over && balance !== arrived - s.out + s.frozen) fail('balance', { balance });
+    // Liveness: whatever is free can be released at the end.
+    later(700); const free = balance - s.frozen;
+    if (free > 0n) { push(operator.address, call(0x57e1e101, release(s.seq, free))); await drain(); if ((await state(t)).seq !== s.seq + 1) fail('stuck', { free }); }
+    stats.over = (stats.over ?? 0) + (over ? 1 : 0);
+  }
+  ok(`${RUNS} runs of ${STEPS} steps, ${bad} violations ${JSON.stringify(stats)}`, bad === 0);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

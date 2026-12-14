@@ -460,29 +460,46 @@ call the receiver throws on leaves its value at the escrow.
 |---|---|---|
 | `0x57e1e101 CallByOperator` | Operator | `Release`, `RefundPayer`, `RefundSigned`, `SendOther` |
 | `0x57e1e102 CallByAnyone` | Anyone | `GiveNotice`, `ReleaseNoticed`, `PayOwed`, `ReleaseCleared`, `PrepareWallet` |
-| `0x57e1e103 CallByAdmins` | Admins, at least 0.25 TON | `Freeze`, `ReleaseFrozen` |
+| `0x57e1e103 CallByAdmins` | Admins, at least 0.25 TON | `Freeze`, `ReleaseFrozen`, `Unfreeze` |
 
 `ReceiverStorage { escrow, termsHash, version, state }`. The address is the hash of `merchant_receiver_start.tolk` and the
 storage with version 0 and no state. The start code takes only `ReceiverUpgrade` from the escrow. `withCode` in a call
 sends the current code ahead of it (0.08 TON, the rest returns): for a receiver without code or with an earlier one. Admin
-calls always do. Without it such a receiver refuses the call (its code: 607; the start code: 63).
+calls always do. Without it such a receiver refuses the call (its code: 607; the start code: 63). Every call brings the
+receiver at least 0.1 TON (608): it pays for itself and fills the storage reserve, so a payer's TON never does.
 
 ### 5a.2 A jetton operation: prove, then pay
 
 A contract cannot read its jetton balance. The receiver sends `amount + frozen + owedTotal` to itself: its jetton wallet
 refuses when there is less, and otherwise notifies it. The notification counts only from the own jetton wallet, with the
-receiver as the initiator and the number of the waiting operation. Then the recipients are paid in one transaction.
+receiver as the initiator and the number of the waiting operation. Then the money leaves.
 
-- The own jetton wallet's address is asked from the terms' minter once (TEP-89), in the first operation.
+A release is paid in two steps. A wallet the issuer blocked sends a transfer back without telling the receiver, so the
+merchant's part goes first, with the receiver as the address for the excesses; the platform and the treasury are paid when
+that message comes from the merchant's own wallet, about this transfer. `Finished` 0 after a release therefore means that
+the merchant was paid.
+
+- The addresses of the own and the merchant's jetton wallets are asked from the terms' minter once (TEP-89), in the first
+  operation.
 - One operation at a time: a second one ends with 630. No answer for 10 minutes: the next operation takes its place, and
   a late proof pays nothing. A refused or dropped operation uses up neither `seq` nor a signed refund.
+- No answer from the merchant's wallet for 10 minutes: the shares stay here and are free again; the merchant's part counts
+  as gone, and if it came back, as new money that needs a new notice. No shares are charged however often it is repeated.
+  The next call settles this, not a timer.
+- The own wallet refuses the merchant's part: nothing is paid, everything is free again (634); `seq` has grown.
+- `SendOther` also carries `seq` and raises it.
+- An amount above 2^100 is refused (632), a freeze above it too (622): sums always fit.
 - A proof is compared with the current `frozen`: a freeze sent meanwhile works at once and stops the payment.
-- A part the own jetton wallet refuses is `owed` to its recipient (`PayOwed`, anyone). A part the recipient's wallet
+- A platform's, treasury's or refund's part the own jetton wallet refuses is `owed` to its recipient (`PayOwed`, anyone). A part the recipient's wallet
   refuses returns to the balance and is free again.
 - Terms without a minter are in TON: no proof, paid at once.
 
 The result is `Finished { queryId, code, seq }` to the caller: 0 — done; 630 busy, 631 another `seq`, 632 the amount, 633 no
 due notice, 634 the balance is smaller or the wallet refused, 635 an earlier notice covers as much.
+
+`Freeze` needs no proof, so it may name more than there is, also when it lands after the money left. `Unfreeze` takes a
+freeze back, and what `ReleaseFrozen` cleared of it: the money is free again under the notices it had. `ReleaseFrozen` is
+only for money that is there: what it clears waits for `ReleaseCleared` by anyone and would take the next payment.
 
 ### 5a.3 Notices
 
@@ -494,27 +511,37 @@ at most as many notices as hours in `holdPeriod`, and each needs new money.
 
 A merchant's refund and a server key's certificate sign the digests of `WelsentEscrow` over TON values: the account id for an
 address, 0 for TON, the cell hash of `Template`. A used refund is kept until it expires (30 days at most). Admin signatures
-are as in section 4, with domain `0x57e1ad21`, over one nonce for all `threshold` admins.
+are as in section 4, with domain `0x57e1ad21`, over one nonce for all `threshold` admins. A list names no `x` twice: a
+signature is checked by `x` and the parity of `y`.
 
 ### 5a.5 Changes
 
 Operator — the admins, at once; the owner or the operator only stops it. Admin list — 24 hours after the admins announced it,
-8 days after the owner did. Owner — 24 hours. Code of the escrow and the receivers — the owner announces, anyone applies
+8 days after the owner did; applying it starts a new nonce, so earlier signatures are void. Owner — 8 days: until then the
+owner still cancels what a thief with a copy of the key announced. Code of the escrow and the receivers — the owner announces, anyone applies
 8 days later, the owner or the admins cancel. Windows are 7 days. The testnet (config param 19) has 5 minutes for the
 shortest hold, 1 minute for a notice's bucket, 1 hour for the 8 days.
 
 ### 5a.6 Limits
 
-- Anyone can keep a receiver busy for the seconds of one proof at about 0.02 TON a time; the operator repeats its call.
-- The receiver's storage costs about 0.057 TON a year; each operation fills a reserve of 0.05. With `close` the reserve
-  returns, unless payers' TON, frozen or owed money is there. A debt past the network's limit freezes the account.
+- Anyone can keep a receiver busy for the seconds of one proof at about 0.02 TON a time, or of a refused one (a notice of
+  more than there is) at about 0.004; the operator repeats its call.
+- While the issuer blocks the merchant's wallet, every attempt to release keeps the receiver busy for 10 minutes.
+- If the issuer blocks the receiver's transfers to a bound payer, a notice makes the money `owed` to that payer, and it
+  waits for the unblocking: nobody can give it to the merchant.
+- Right after a new receiver code was applied, an admins' call to a receiver with a waiting operation is refused (607) and
+  its signatures are spent: call `UpgradeReceiver` first, when the operation ended.
+- The receiver's storage costs about 0.008 TON a year (config param 18 since 2026-04-29); each operation fills a reserve of 0.05. With `close` the reserve
+  returns, unless payers' TON, frozen or owed money is there. A debt past the network's limit freezes
+  the account: in the sandbox a closed receiver still worked after 10 years and was frozen after 25. Anyone revives it with a
+  message that carries its last code and data and some TON; the books and the frozen sum are kept.
 - A payer's TON pays the gas of its own message and, when the reserve is spent, the storage.
 - If the issuer takes jettons from the receiver, a notice that covers more than is left fails (634); the operator releases
   the rest.
 - The escrow needs some TON of its own for storage.
 
 In the sandbox with the reference jetton: the first release with three parts ≈ 0.11 TON (it also deploys the recipients'
-jetton wallets), the next ≈ 0.054, a notice ≈ 0.021.
+jetton wallets), the next ≈ 0.055, a notice ≈ 0.021.
 
 ### 5a.7 Exit codes
 
@@ -530,6 +557,7 @@ jetton wallets), the next ≈ 0.054, a notice ≈ 0.021.
 | 607 | The receiver's code is not the current one | 640–642 | Not the operator; not the owner; neither |
 | 608 | Call value too small | 643–645 | Nothing announced; not due; expired |
 | 609, 610 | Fee above its cap; surcharge above its cap | 646 | Not the announced owner |
+| 622 | `Freeze` of nothing or of more than 2^100 | | |
 | 611 | The terms name no payer | 647, 648 | An upgrade is announced; another upgrade |
 | 612 | Not the authority's key | 529, 530 | Number of signatures; the same admin twice |
 

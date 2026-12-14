@@ -2,7 +2,7 @@
 // different admins over one nonce (each signature as in admins.tolk: the contract kind, the network, the contract, the
 // nonce, a deadline, the action). The list (1..8 keys and the threshold, replaced whole) changes 24 hours after the admins
 // announced it, or as long as an upgrade waits after the owner did: otherwise a stolen owner key would replace the admins
-// who can cancel its upgrade.
+// who can cancel its upgrade. A new list starts a new nonce: what was signed under the earlier list is void.
 import "admins"
 
 const ERR_SIGNATURE_COUNT = 529
@@ -54,13 +54,16 @@ fun useQuorum(mutate admins: QuorumState, domain: uint32, action: uint256, signa
     admins.nonce += 1;
 }
 
-/// The keys of a list as the admins map, its threshold checked: 1..the number of keys.
+/// The keys of a list as the admins map, its threshold checked: 1..the number of keys. No `x` twice: a signature is
+/// checked by `x` and the parity of `y`, so one Passkey would take two places.
 fun quorumKeysOf(quorum: QuorumList): map<uint256, bool> {
     val list = quorum.list.load();
     val keys = adminKeysOf(list);
+    var holders = createEmptyMap<uint256, bool>();
     var count = 0;
     var entry = list.keys.findFirst();
     while (entry.isFound) {
+        assert (holders.addIfNotExists(entry.loadValue().x, true)) throw ERR_INVALID_ADMINS;
         count += 1;
         entry = list.keys.iterateNext(entry);
     }

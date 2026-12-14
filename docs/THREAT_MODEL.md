@@ -87,6 +87,11 @@ Each invariant holds against every attacker above unless its line names an accep
 | E4 | Changing any term gives another receiver address | same (CREATE2 / PDA seeds / state init) |
 | E5 | An admin signature is bound to the escrow, chain, nonce and exact refund or operator; one stolen admin key cannot stop the owner from replacing the admin list (R3-7) | `WelsentAdmins`, `welsent_escrow` admins, `admins.tolk` |
 
+The escrow for merchants (`WelsentEscrow`, `ton/merchant_escrow.tolk`; not deployed yet) has its own rules: `docs/evm-tron.md`
+§12a and `docs/ton.md` §5a. In short: money leaves only to the merchant, the platform, the treasury, the bound payer or an
+address the merchant signed; anyone releases it `holdPeriod` after a notice; the admins freeze, and frozen money goes only
+to the merchant; its cold owner key can upgrade it in 8 public days, and the owner or the admins cancel.
+
 ### Shared infrastructure
 
 | ID | Invariant | Where |
@@ -116,6 +121,8 @@ The full list with reasons is in `INTERNAL_REVIEW.md` («Accepted»). The ones a
 - **R3-16:** a skipped item stays payable beside a re-signed one, and a forget does not void items signed before it;
   the executor never submits both.
 - **TRON2-2:** a TRX payee can trigger the owner's due plan during a payout; both succeed.
+- **2 of 2 recovery:** one of the two server keys, stolen, cancels every recovery until the root key replaces the pair; with
+  the root key stolen too, the owner cannot recover. Losing either key has the same effect as a permanent cancel.
 - **TON escrow:** a closed receiver that ever passes the storage-freeze limit freezes jettons sent to it afterwards.
 
 ## 6. Property tests

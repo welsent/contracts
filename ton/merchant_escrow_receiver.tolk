@@ -10,8 +10,12 @@ tolk 1.4.2
 // A jetton balance cannot be read, so it is proved: the receiver sends `amount` + `frozen` + `owedTotal` to itself; its
 // jetton wallet refuses when there is less, and otherwise notifies it with itself as the initiator. Only then money is
 // paid. One operation at a time: while a proof is on its way the money is away from the wallet. The wallet handles
-// messages in order, so a bounce of an earlier transfer is always here before a later proof. The wallet's address comes
+// messages in order, so a bounce of an earlier transfer is always here before a later proof. The wallets' addresses come
 // from the minter of the terms, once. An operation that gets no answer in 10 minutes gives way to the next one.
+//
+// A merchant whose wallet the issuer blocked sends the money back without a word. So the merchant's part goes first, and
+// the platform and the treasury get theirs only when the merchant's wallet said it took it (its "excesses" message);
+// without it they stay here, and no shares are ever charged on money that came back.
 //
 // TON the receiver holds: the payers' (the asset of terms without a minter, or sent by mistake), its storage `reserve`,
 // and the `budget` of the waiting operation. A call pays for itself and gets the rest back.
@@ -24,7 +28,8 @@ const LEG_VALUE = ton("0.05")                // one jetton transfer
 const LEGS_BUDGET = ton("0.17")              // three of them and the last message
 const PROOF_VALUE = ton("0.14")
 const PROOF_FORWARD = ton("0.07")            // what the notification comes back with: it pays the payout's compute
-const LOOKUP_VALUE = ton("0.06")
+const SHARES_BUDGET = ton("0.12")            // what stays of it for the shares after the merchant's part
+const LOOKUP_VALUE = ton("0.04")
 const CALL_GAS = ton("0.05")
 const PENDING_TTL = 600
 const MAX_DELETED = 4                       // old notices and used refunds forgotten per call
@@ -45,6 +50,11 @@ const KIND_NOTICE = 4
 const KIND_OWED = 5
 const KIND_CLEARED = 6
 const KIND_PREPARE = 7
+// Pending.stage
+const STAGE_PROOF = 0
+const STAGE_LOOKUP = 1
+const STAGE_MERCHANT = 2
+const PAYING = -1                            // from `execute`: the merchant's part left, the shares wait
 // The low 3 bits of a jetton message's query id, above them the operation's number.
 const LEG_PROOF = 0
 const LEG_MERCHANT = 1
@@ -53,6 +63,7 @@ const LEG_TREASURY = 3
 const LEG_REFUND = 4
 const LEG_LOOKUP = 5
 const LEG_OTHER = 6
+const LEG_LOOKUP_MERCHANT = 7
 
 struct (0x0f8a7ea5) AskToTransfer {
     queryId: uint64
@@ -83,7 +94,11 @@ struct (0xd1735400) ResponseWalletAddress {
     ownerAddress: Cell<address>?
 }
 
-type ReceiverMessage = ReceiverCall | ReceiverUpgrade | TransferNotification | ResponseWalletAddress
+struct (0xd53276db) ReturnExcessesBack {
+    queryId: uint64
+}
+
+type ReceiverMessage = ReceiverCall | ReceiverUpgrade | TransferNotification | ResponseWalletAddress | ReturnExcessesBack
 
 @pure
 fun keccak2(a: slice, b: slice): uint256
@@ -133,6 +148,43 @@ fun finish(storage: ReceiverStorage, state: ReceiverState, keep: coins, close: b
     }).send(SEND_MODE_CARRY_ALL_BALANCE + SEND_MODE_IGNORE_ERRORS);
 }
 
+/// The call ends, its operation waits: the state is saved, the budget stays, the rest of the value returns.
+fun park(storage: ReceiverStorage, state: ReceiverState, op: Pending, payers: coins) {
+    var next = state;
+    next.pending = op.toCell();
+    next.reserve = MIN_STORAGE;
+    save(storage, next);
+    reserveToncoinsOnBalance(payers + op.budget + MIN_STORAGE, RESERVE_MODE_AT_MOST);
+    createMessage({ bounce: BounceMode.NoBounce, value: 0, dest: op.excessesTo }).send(SEND_MODE_CARRY_ALL_BALANCE + SEND_MODE_IGNORE_ERRORS);
+}
+
+/// An operation without an answer in 10 minutes is over: its budget goes back, the shares that never left are free again.
+fun dropExpired(mutate state: ReceiverState) {
+    if (state.pending == null) {
+        return;
+    }
+    val old = state.pending!.load();
+    if (blockchain.now() < old.startedAt + PENDING_TTL) {
+        return;
+    }
+    if (old.stage == STAGE_MERCHANT) {
+        var account = state.account.load();
+        account.out -= old.welsentFee + old.gasSurcharge;
+        state.account = account.toCell();
+    }
+    createMessage({ bounce: BounceMode.NoBounce, value: old.budget, dest: old.excessesTo }).send(SEND_MODE_PAY_FEES_SEPARATELY);
+    state.pending = null;
+}
+
+fun askWallet(minter: address, number: uint32, leg: int, holder: address) {
+    createMessage({
+        bounce: BounceMode.Only256BitsOfBody,
+        value: LOOKUP_VALUE,
+        dest: minter,
+        body: RequestWalletAddress { queryId: (number << 3) | leg, ownerAddress: holder, includeOwnerAddress: false },
+    }).send(SEND_MODE_PAY_FEES_SEPARATELY);
+}
+
 fun sendJettons(jettonWallet: address, number: uint32, leg: int, to: address, amount: coins, value: coins, forward: coins, excessesTo: address) {
     if (amount == 0) {
         return;
@@ -165,16 +217,33 @@ fun payPart(state: ReceiverState, leg: int, to: address, amount: coins, excesses
     sendJettons(state.jettonWallet!, state.counter, leg, to, amount, LEG_VALUE, 0, excessesTo);
 }
 
-/// The merchant first, then the platform's exact share, then the treasury (the fee and the surcharge).
+/// The platform and the treasury.
 @inline_ref
-fun paySplit(state: ReceiverState, template: Template, amount: coins, welsentFee: coins, gasSurcharge: coins, excessesTo: address) {
+fun payShares(state: ReceiverState, template: Template, toPlatform: coins, toTreasury: coins, excessesTo: address) {
     val tail = template.tail.load();
-    val share = mulDivFloor(amount, tail.platformBps, BPS);
-    payPart(state, LEG_MERCHANT, template.merchant, amount - share - welsentFee - gasSurcharge, excessesTo);
     if (tail.platform != null) {
-        payPart(state, LEG_PLATFORM, tail.platform!, share, excessesTo);
+        payPart(state, LEG_PLATFORM, tail.platform!, toPlatform, excessesTo);
     }
-    payPart(state, LEG_TREASURY, tail.treasury, welsentFee + gasSurcharge, excessesTo);
+    payPart(state, LEG_TREASURY, tail.treasury, toTreasury, excessesTo);
+}
+
+/// The merchant first, then the platform's exact share and the treasury (the fee and the surcharge): TON at once, a jetton
+/// when the merchant's wallet answers here (PAYING; `op` keeps the parts).
+@inline_ref
+fun paySplit(state: ReceiverState, template: Template, mutate op: Pending, amount: coins, welsentFee: coins): int {
+    val share = mulDivFloor(amount, template.tail.load().platformBps, BPS);
+    val toTreasury = welsentFee + op.gasSurcharge;
+    val toMerchant = amount - share - toTreasury;
+    if (state.jettonWallet == null) {
+        payPart(state, LEG_MERCHANT, template.merchant, toMerchant, op.excessesTo);
+        payShares(state, template, share, toTreasury, op.excessesTo);
+        return 0;
+    }
+    payPart(state, LEG_MERCHANT, template.merchant, toMerchant, contract.getAddress());
+    op.amount = amount;
+    op.welsentFee = share;
+    op.gasSurcharge = toTreasury;
+    return PAYING;
 }
 
 /// The latest notice that is due: everything that had arrived by it (0 — none). The earlier ones cover less and are
@@ -200,7 +269,7 @@ fun dueNotice(notices: map<uint32, coins>, holdPeriod: uint32): (map<uint32, coi
 }
 
 /// `balance` of the terms' asset is here for certain: does the operation or says why not. Returns what left and the code.
-fun execute(mutate state: ReceiverState, terms: Terms, op: Pending, balance: coins): (coins, int) {
+fun execute(mutate state: ReceiverState, terms: Terms, mutate op: Pending, balance: coins): (coins, int) {
     val template = terms.template.load();
     var account = state.account.load();
     val free = freeOf(account, balance);
@@ -250,8 +319,7 @@ fun execute(mutate state: ReceiverState, terms: Terms, op: Pending, balance: coi
         account.frozen -= paid;
         account.seq += 1;
         state.account = account.toCell();
-        paySplit(state, template, paid, mulDivFloor(paid, template.tail.load().welsentBps, BPS), 0, op.excessesTo);
-        return (paid, 0);
+        return (paid, paySplit(state, template, mutate op, paid, mulDivFloor(paid, template.tail.load().welsentBps, BPS)));
     }
 
     paid = op.amount;
@@ -274,8 +342,7 @@ fun execute(mutate state: ReceiverState, terms: Terms, op: Pending, balance: coi
     account.seq += 1;
     state.account = account.toCell();
     if (!toPayer) {
-        paySplit(state, template, paid, welsentFee, op.gasSurcharge, op.excessesTo);
-        return (paid, 0);
+        return (paid, paySplit(state, template, mutate op, paid, welsentFee));
     }
     var to = terms.refundTo;
     if (op.refund != null) {
@@ -300,47 +367,40 @@ fun sendProof(state: ReceiverState, op: Pending) {
     sendJettons(state.jettonWallet!, state.counter, LEG_PROOF, contract.getAddress(), proved, PROOF_VALUE, PROOF_FORWARD, op.excessesTo);
 }
 
-/// Starts an operation: TON is paid at once, a jetton after the proof (and the lookup of the own jetton wallet).
-fun start(storage: ReceiverStorage, state: ReceiverState, terms: Terms, op: Pending, messageValue: coins) {
+/// Starts an operation: TON is paid at once, a jetton after the proof (and the lookup of the jetton wallets).
+fun start(storage: ReceiverStorage, state: ReceiverState, terms: Terms, op: Pending, messageValue: coins, payers: coins) {
     var next = state;
-    val payers = payersTon(state, messageValue);
     val template = terms.template.load();
     if (template.minter == null) {
-        assert (messageValue >= CALL_GAS + MIN_STORAGE) throw ERR_LOW_VALUE;
-        val (paid, code) = execute(mutate next, terms, op, payers);
+        var now = op;
+        val (paid, code) = execute(mutate next, terms, mutate now, payers);
         val account = next.account.load();
         val close = op.close & (code == 0) & (payers - paid <= CLOSE_DUST) & (account.frozen + account.owedTotal == 0);
         finish(storage, next, payers - paid, close, op.excessesTo, op.queryId, code);
         return;
     }
-    if ((op.amount == 0) & (op.kind != KIND_OWED) & (op.kind != KIND_PREPARE)) {
-        val keep = next.pending == null ? payers : payers + next.pending!.load().budget;
+    val keep = next.pending == null ? payers : payers + next.pending!.load().budget;
+    if (((op.amount == 0) & (op.kind != KIND_OWED) & (op.kind != KIND_PREPARE)) | (op.amount > MAX_AMOUNT)) {
         finish(storage, next, keep, false, op.excessesTo, op.queryId, REFUSED_AMOUNT);
         return;
     }
     if (next.pending != null) {
-        val old = next.pending!.load();
-        if (blockchain.now() < old.startedAt + PENDING_TTL) {
-            finish(storage, next, payers + old.budget, false, op.excessesTo, op.queryId, REFUSED_BUSY);
-            return;
-        }
-        // No answer in time: the earlier caller's budget goes back.
-        createMessage({ bounce: BounceMode.NoBounce, value: old.budget, dest: old.excessesTo }).send(SEND_MODE_PAY_FEES_SEPARATELY);
-        next.pending = null;
+        finish(storage, next, keep, false, op.excessesTo, op.queryId, REFUSED_BUSY);
+        return;
     }
     next.counter += 1;
     var waiting = op;
     waiting.startedAt = blockchain.now();
-    if (next.jettonWallet == null) {
-        assert (messageValue >= LOOKUP_VALUE + PROOF_VALUE + LEGS_BUDGET + CALL_GAS + MIN_STORAGE) throw ERR_LOW_VALUE;
-        waiting.lookup = true;
+    if ((next.jettonWallet == null) | (next.merchantWallet == null)) {
+        assert (messageValue >= 2 * LOOKUP_VALUE + PROOF_VALUE + LEGS_BUDGET + CALL_GAS + MIN_STORAGE) throw ERR_LOW_VALUE;
+        waiting.stage = STAGE_LOOKUP;
         waiting.budget = PROOF_VALUE + LEGS_BUDGET;
-        createMessage({
-            bounce: BounceMode.Only256BitsOfBody,
-            value: LOOKUP_VALUE,
-            dest: template.minter!,
-            body: RequestWalletAddress { queryId: (next.counter << 3) | LEG_LOOKUP, ownerAddress: contract.getAddress(), includeOwnerAddress: false },
-        }).send(SEND_MODE_PAY_FEES_SEPARATELY);
+        if (next.jettonWallet == null) {
+            askWallet(template.minter!, next.counter, LEG_LOOKUP, contract.getAddress());
+        }
+        if (next.merchantWallet == null) {
+            askWallet(template.minter!, next.counter, LEG_LOOKUP_MERCHANT, template.merchant);
+        }
     } else {
         if (op.kind == KIND_PREPARE) {
             finish(storage, next, payers, false, op.excessesTo, op.queryId, 0);
@@ -350,11 +410,7 @@ fun start(storage: ReceiverStorage, state: ReceiverState, terms: Terms, op: Pend
         waiting.budget = LEGS_BUDGET;
         sendProof(next, waiting);
     }
-    next.pending = waiting.toCell();
-    next.reserve = MIN_STORAGE;
-    save(storage, next);
-    reserveToncoinsOnBalance(payers + waiting.budget + MIN_STORAGE, RESERVE_MODE_AT_MOST);
-    createMessage({ bounce: BounceMode.NoBounce, value: 0, dest: op.excessesTo }).send(SEND_MODE_CARRY_ALL_BALANCE + SEND_MODE_IGNORE_ERRORS);
+    park(storage, next, waiting, payers);
 }
 
 /// keccak256(abi.encode(uint8 scheme, bytes key)) of a P-256 key, as in the EVM escrow.
@@ -413,14 +469,14 @@ fun stateOf(storage: ReceiverStorage, terms: Cell<Terms>): ReceiverState {
         out: 0, frozen: 0, cleared: 0, owedTotal: 0, seq: 0, notices: createEmptyMap(), owed: createEmptyMap(),
     };
     return {
-        terms, jettonWallet: null, lastRefundTo: null, counter: 0, reserve: 0, account: account.toCell(), pending: null,
+        terms, jettonWallet: null, merchantWallet: null, lastRefundTo: null, counter: 0, reserve: 0, account: account.toCell(), pending: null,
         usedRefunds: createEmptyMap(),
     };
 }
 
 fun operation(kind: uint8, amount: coins, msg: ReceiverCall): Pending {
     return {
-        kind, startedAt: 0, lookup: false, amount, welsentFee: 0, gasSurcharge: 0, budget: 0,
+        kind, startedAt: 0, stage: STAGE_PROOF, amount, welsentFee: 0, gasSurcharge: 0, budget: 0,
         queryId: msg.queryId, excessesTo: msg.excessesTo, close: false, refund: null,
     };
 }
@@ -429,13 +485,17 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
     val storage = ReceiverStorage.load();
     assert (sender == storage.escrow) throw ERR_ONLY_ESCROW;
     assert (msg.version == storage.version) throw ERR_VERSION;
+    // Every call pays for itself and fills the storage reserve, so the payers' TON never does.
+    assert (messageValue >= CALL_GAS + MIN_STORAGE) throw ERR_LOW_VALUE;
     var state = stateOf(storage, msg.terms);
+    val payers = payersTon(state, messageValue);
+    dropExpired(mutate state);
     val terms = msg.terms.load();
     val template = terms.template.load();
     val tail = template.tail.load();
     var account = state.account.load();
     // What stays besides the storage reserve when a call ends here.
-    val keep = payersTon(state, messageValue) + (state.pending == null ? 0 as coins : state.pending!.load().budget);
+    val keep = payers + (state.pending == null ? 0 as coins : state.pending!.load().budget);
     val action = ReceiverAction.fromCell(msg.action);
     match (action) {
         Release => {
@@ -450,7 +510,7 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
             op.welsentFee = action.welsentFee;
             op.gasSurcharge = action.gasSurcharge;
             op.close = action.close;
-            start(storage, state, terms, op, messageValue);
+            start(storage, state, terms, op, messageValue, payers);
         }
         RefundPayer => {
             assert (msg.role == ROLE_OPERATOR) throw ERR_ROLE;
@@ -461,7 +521,7 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
             }
             var op = operation(KIND_REFUND, action.amount, msg);
             op.close = action.close;
-            start(storage, state, terms, op, messageValue);
+            start(storage, state, terms, op, messageValue, payers);
         }
         RefundSigned => {
             assert (msg.role == ROLE_OPERATOR) throw ERR_ROLE;
@@ -493,30 +553,37 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
             var op = operation(KIND_REFUND, action.amount, msg);
             op.close = action.close;
             op.refund = PendingRefund { to: action.to, usedKey }.toCell();
-            start(storage, state, terms, op, messageValue);
+            start(storage, state, terms, op, messageValue, payers);
         }
         SendOther => {
             assert (msg.role == ROLE_OPERATOR) throw ERR_ROLE;
             assert (!action.toPayer || (terms.refundTo != null)) throw ERR_NO_BOUND_PAYER;
             assert (messageValue >= LEG_VALUE + CALL_GAS + MIN_STORAGE) throw ERR_LOW_VALUE;
+            if (action.seq != account.seq) {
+                finish(storage, state, keep, false, msg.excessesTo, msg.queryId, REFUSED_SEQ);
+                return;
+            }
+            account.seq += 1;
             val to = action.toPayer ? terms.refundTo! : template.merchant;
             if (action.jettonWallet == null) {
                 assert (template.minter != null) throw ERR_OTHER_ASSET;
-                if ((action.amount == 0) | (action.amount > payersTon(state, messageValue))) {
+                if ((action.amount == 0) | (action.amount > payers)) {
                     finish(storage, state, keep, false, msg.excessesTo, msg.queryId, REFUSED_AMOUNT);
                     return;
                 }
+                state.account = account.toCell();
                 createMessage({ bounce: BounceMode.NoBounce, value: action.amount, dest: to }).send(SEND_MODE_PAY_FEES_SEPARATELY);
                 finish(storage, state, keep - action.amount, false, msg.excessesTo, msg.queryId, 0);
                 return;
             }
             // Never the wallet of the terms' own jetton: that would pass the shares and the freeze.
             assert ((template.minter == null) || ((state.jettonWallet != null) && (state.jettonWallet! != action.jettonWallet!))) throw ERR_OTHER_ASSET;
+            state.account = account.toCell();
             sendJettons(action.jettonWallet!, 0, LEG_OTHER, to, action.amount, LEG_VALUE, 0, msg.excessesTo);
             finish(storage, state, keep, false, msg.excessesTo, msg.queryId, 0);
         }
         GiveNotice => {
-            start(storage, state, terms, operation(KIND_NOTICE, action.amount, msg), messageValue);
+            start(storage, state, terms, operation(KIND_NOTICE, action.amount, msg), messageValue, payers);
         }
         ReleaseNoticed => {
             val (_, arrived) = dueNotice(account.notices, tail.holdPeriod);
@@ -524,7 +591,7 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
                 finish(storage, state, keep, false, msg.excessesTo, msg.queryId, REFUSED_NOT_DUE);
                 return;
             }
-            start(storage, state, terms, operation(KIND_NOTICED, arrived - account.out, msg), messageValue);
+            start(storage, state, terms, operation(KIND_NOTICED, arrived - account.out, msg), messageValue, payers);
         }
         PayOwed => {
             if (!account.owed.exists(action.recipient)) {
@@ -533,21 +600,22 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
             }
             var op = operation(KIND_OWED, 0, msg);
             op.refund = PendingRefund { to: action.recipient, usedKey: 0 }.toCell();
-            start(storage, state, terms, op, messageValue);
+            start(storage, state, terms, op, messageValue, payers);
         }
         ReleaseCleared => {
             if ((action.amount == 0) | (action.amount > account.cleared)) {
                 finish(storage, state, keep, false, msg.excessesTo, msg.queryId, REFUSED_AMOUNT);
                 return;
             }
-            start(storage, state, terms, operation(KIND_CLEARED, action.amount, msg), messageValue);
+            start(storage, state, terms, operation(KIND_CLEARED, action.amount, msg), messageValue, payers);
         }
         PrepareWallet => {
-            start(storage, state, terms, operation(KIND_PREPARE, 0, msg), messageValue);
+            start(storage, state, terms, operation(KIND_PREPARE, 0, msg), messageValue, payers);
         }
         Freeze => {
             // At once and without a proof, also while an operation waits: its proof is compared with the new `frozen`.
             assert (msg.role == ROLE_ADMINS) throw ERR_ROLE;
+            assert ((action.amount > 0) & (account.frozen + action.amount <= MAX_AMOUNT)) throw ERR_INVALID_AMOUNT;
             account.frozen += action.amount;
             account.out += action.amount;
             state.account = account.toCell();
@@ -557,6 +625,15 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
             assert (msg.role == ROLE_ADMINS) throw ERR_ROLE;
             assert ((action.amount > 0) & (account.cleared + action.amount <= account.frozen)) throw ERR_NOT_FROZEN;
             account.cleared += action.amount;
+            state.account = account.toCell();
+            finish(storage, state, keep, false, msg.excessesTo, msg.queryId, 0);
+        }
+        Unfreeze => {
+            assert (msg.role == ROLE_ADMINS) throw ERR_ROLE;
+            assert ((action.amount > 0) & (action.amount <= account.frozen)) throw ERR_NOT_FROZEN;
+            account.frozen -= action.amount;
+            account.out -= action.amount;
+            account.cleared = min(account.cleared, account.frozen);
             state.account = account.toCell();
             finish(storage, state, keep, false, msg.excessesTo, msg.queryId, 0);
         }
@@ -572,10 +649,31 @@ fun complete(storage: ReceiverStorage, state: ReceiverState, op: Pending, balanc
         finish(storage, next, payers, false, op.excessesTo, op.queryId, REFUSED_PROOF);
         return;
     }
-    val (_, code) = execute(mutate next, next.terms.load(), op, balance!);
-    val account = next.account.load();
-    val close = op.close & (code == 0) & (payers <= CLOSE_DUST) & (account.frozen + account.owedTotal == 0);
-    finish(storage, next, payers, close, op.excessesTo, op.queryId, code);
+    var current = op;
+    val (_, code) = execute(mutate next, next.terms.load(), mutate current, balance!);
+    if (code == PAYING) {
+        current.stage = STAGE_MERCHANT;
+        current.startedAt = blockchain.now();
+        current.budget = SHARES_BUDGET;
+        park(storage, next, current, payers);
+        return;
+    }
+    finish(storage, next, payers, closes(next, op, payers, code), op.excessesTo, op.queryId, code);
+}
+
+@inline_ref
+fun closes(state: ReceiverState, op: Pending, payers: coins, code: int): bool {
+    val account = state.account.load();
+    return op.close & (code == 0) & (payers <= CLOSE_DUST) & (account.frozen + account.owedTotal == 0);
+}
+
+/// The merchant's wallet took the merchant's part: the shares leave.
+fun completeRelease(storage: ReceiverStorage, state: ReceiverState, op: Pending, messageValue: coins) {
+    var next = state;
+    val payers = payersTon(state, messageValue);
+    next.pending = null;
+    payShares(next, next.terms.load().template.load(), op.welsentFee, op.gasSurcharge, op.excessesTo);
+    finish(storage, next, payers, closes(next, op, payers, 0), op.excessesTo, op.queryId, 0);
 }
 
 fun onInternalMessage(in: InMessage) {
@@ -614,7 +712,7 @@ fun onInternalMessage(in: InMessage) {
                 return;
             }
             val op = state.pending!.load();
-            if ((in.senderAddress != state.jettonWallet!) | op.lookup | (msg.queryId != ((state.counter << 3) | LEG_PROOF))) {
+            if ((in.senderAddress != state.jettonWallet!) | (op.stage != STAGE_PROOF) | (msg.queryId != ((state.counter << 3) | LEG_PROOF))) {
                 return;
             }
             if ((msg.transferInitiator == null) || (msg.transferInitiator! != contract.getAddress())) {
@@ -633,25 +731,46 @@ fun onInternalMessage(in: InMessage) {
             }
             var op = state.pending!.load();
             val minter = state.terms.load().template.load().minter;
-            if (!op.lookup | (in.senderAddress != minter!) | (msg.queryId != ((state.counter << 3) | LEG_LOOKUP)) | (msg.jettonWalletAddress == null)) {
+            if ((op.stage != STAGE_LOOKUP) | (in.senderAddress != minter!) | ((msg.queryId >> 3) != state.counter) | (msg.jettonWalletAddress == null)) {
                 return;
             }
             val payers = payersTon(state, in.valueCoins);
-            state.jettonWallet = msg.jettonWalletAddress;
+            if ((msg.queryId & 7) == LEG_LOOKUP) {
+                state.jettonWallet = msg.jettonWalletAddress;
+            } else if ((msg.queryId & 7) == LEG_LOOKUP_MERCHANT) {
+                state.merchantWallet = msg.jettonWalletAddress;
+            }
+            if ((state.jettonWallet == null) | (state.merchantWallet == null)) {
+                park(storage, state, op, payers);
+                return;
+            }
             if (op.kind == KIND_PREPARE) {
                 complete(storage, state, op, 0, in.valueCoins);
                 return;
             }
-            op.lookup = false;
+            op.stage = STAGE_PROOF;
             op.budget = LEGS_BUDGET;
             sendProof(state, op);
-            state.pending = op.toCell();
-            save(storage, state);
-            reserveToncoinsOnBalance(payers + op.budget + MIN_STORAGE, RESERVE_MODE_AT_MOST);
-            createMessage({ bounce: BounceMode.NoBounce, value: 0, dest: op.excessesTo }).send(SEND_MODE_CARRY_ALL_BALANCE + SEND_MODE_IGNORE_ERRORS);
+            park(storage, state, op, payers);
+        }
+        ReturnExcessesBack => {
+            // Any wallet sends these; only the merchant's, about the awaited transfer, says that it was taken.
+            val storage = ReceiverStorage.load();
+            if (storage.state == null) {
+                return;
+            }
+            val state = storage.state!.load();
+            if ((state.pending == null) | (state.merchantWallet == null)) {
+                return;
+            }
+            val op = state.pending!.load();
+            if ((in.senderAddress != state.merchantWallet!) | (op.stage != STAGE_MERCHANT) | (msg.queryId != ((state.counter << 3) | LEG_MERCHANT))) {
+                return;
+            }
+            completeRelease(storage, state, op, in.valueCoins);
         }
         else => {
-            // Excesses, top-ups, a payer's TON.
+            // Top-ups, a payer's TON.
         }
     }
 }
@@ -669,7 +788,7 @@ fun onBouncedMessage(in: InMessageBounced) {
     val template = state.terms.load().template.load();
     if ((opcode == 0x2c76b973) & (template.minter != null)) {
         // The minter does not answer such requests.
-        if ((in.senderAddress == template.minter!) & (state.pending != null) & (queryId == ((state.counter << 3) | LEG_LOOKUP))) {
+        if ((in.senderAddress == template.minter!) & (state.pending != null) & ((queryId >> 3) == state.counter)) {
             complete(storage, state, state.pending!.load(), null, in.valueCoins);
         }
         return;
@@ -685,6 +804,17 @@ fun onBouncedMessage(in: InMessageBounced) {
             complete(storage, state, state.pending!.load(), null, in.valueCoins);
         }
         return;
+    }
+    if ((leg == LEG_MERCHANT) & (state.pending != null) & ((queryId >> 3) == state.counter)) {
+        val op = state.pending!.load();
+        if (op.stage == STAGE_MERCHANT) {
+            // The own wallet refused the merchant's part: nothing left, everything is free again.
+            var account = state.account.load();
+            account.out -= op.amount;
+            state.account = account.toCell();
+            complete(storage, state, op, null, in.valueCoins);
+            return;
+        }
     }
     // The own wallet refused a part after the proof (the issuer locked it): it is still here and stays owed.
     val amount = in.bouncedBody.loadCoins();

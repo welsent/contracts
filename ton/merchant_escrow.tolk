@@ -8,7 +8,8 @@ tolk 1.4.2
 //  - the admins (Passkeys with a threshold, quorum-admins.tolk): a freeze and its release. They also name the operator and
 //    cancel an upgrade;
 //  - the owner (a cold key): an upgrade of this code or of the receivers', announced 8 days ahead; the reserve for lost
-//    admin keys, also 8 days; stopping the operator.
+//    admin keys and a new owner, also 8 days (until then the owner cancels what a thief with a copy of the key
+//    announced); stopping the operator.
 // What a receiver may do with money it checks itself; nobody here can name a destination. Public calls come through the
 // escrow too. A receiver is born with a tiny start code that only takes its real one from here, so the addresses do not
 // depend on the code that is ever upgraded, and the real code travels once, not with every call. A call a receiver throws on leaves its value here.
@@ -169,6 +170,7 @@ fun onInternalMessage(in: InMessage) {
             val quorum = msg.admins.load();
             admins.keys = quorumKeysOf(quorum);
             admins.threshold = quorum.threshold;
+            admins.nonce += 1;
             admins.pendingHash = 0;
             admins.pendingReadyAt = 0;
             admins.pendingByOwner = false;
@@ -191,7 +193,7 @@ fun onInternalMessage(in: InMessage) {
             assert (in.senderAddress == storage.owner) throw ERR_NOT_OWNER;
             var change = storage.change.load();
             change.newOwner = msg.newOwner;
-            change.ownerReadyAt = blockchain.now() + CHANGE_DELAY;
+            change.ownerReadyAt = blockchain.now() + upgradeDelay();
             storage.change = change.toCell();
             storage.save();
         }

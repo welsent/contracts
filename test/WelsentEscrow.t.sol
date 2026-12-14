@@ -854,8 +854,8 @@ contract WelsentEscrowRefundTest is EscrowFixture {
     function test_aRefundNeverGoesToARecipientOfReleases() public {
         Terms memory terms = batch(1);
         fund(terms, 100e6);
-        address[6] memory bad = [merchant, treasury, platform, address(0), address(usd), address(escrow)];
-        for (uint256 i = 0; i < 6; i++) {
+        address[7] memory bad = [merchant, treasury, platform, address(0), address(usd), address(escrow), escrow.receiverOf(terms)];
+        for (uint256 i = 0; i < 7; i++) {
             RefundProof memory proof = byKey(merchantKey, digestOf(terms, bad[i], 20e6), WINDOW);
             vm.expectRevert(WelsentEscrow.InvalidRefundAddress.selector);
             refund(terms, bad[i], 20e6, proof);
@@ -993,6 +993,11 @@ contract WelsentEscrowAdminTest is EscrowFixture {
         escrow.proposeAdminsByOwner(new WelsentQuorumAdmins.AdminKey[](9), 1);
         vm.expectRevert(WelsentQuorumAdmins.InvalidAdmins.selector);
         escrow.proposeAdminsByOwner(new WelsentQuorumAdmins.AdminKey[](0), 0);
+        // the mirrored point is the same holder's second key
+        WelsentQuorumAdmins.AdminKey[] memory mirrored = keys(adminA, adminB, adminC);
+        mirrored[2] = WelsentQuorumAdmins.AdminKey(mirrored[0].x, bytes32(0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF - uint256(mirrored[0].y)));
+        vm.expectRevert(WelsentQuorumAdmins.InvalidAdmins.selector);
+        escrow.proposeAdminsByOwner(mirrored, 2);
         vm.stopPrank();
     }
 
@@ -1016,6 +1021,25 @@ contract WelsentEscrowAdminTest is EscrowFixture {
         WelsentQuorumAdmins.AdminSignature[] memory one = signed(adminA, action);
         vm.expectRevert(abi.encodeWithSelector(WelsentQuorumAdmins.WrongNumberOfSignatures.selector, 2));
         escrow.setOperator(address(7), one);
+    }
+
+    /// One of three signed an action the others refused: a later list with a lower threshold does not make it enough.
+    function test_aNewListVoidsEarlierSignatures() public {
+        escrow = deploy(0xff, keys(adminA, adminB, adminC), 2);
+        WelsentQuorumAdmins.AdminKey memory k = key(adminA);
+        uint48 until = uint48(block.timestamp + 30 days);
+        WelsentQuorumAdmins.AdminSignature[] memory one = new WelsentQuorumAdmins.AdminSignature[](1);
+        one[0] = WelsentQuorumAdmins.AdminSignature(k.x, k.y, until, assertion(adminA, escrow.adminDigest(0, until, action), WINDOW));
+        vm.prank(owner);
+        vm.expectEmit(address(escrow));
+        emit WelsentQuorumAdmins.AdminsChangeScheduled(keccak256(abi.encode(keys(adminA), uint256(1))), block.timestamp + 8 days, true);
+        escrow.proposeAdminsByOwner(keys(adminA), 1);
+        vm.warp(block.timestamp + 8 days);
+        escrow.applyAdmins(keys(adminA), 1);
+        assertEq(escrow.adminNonce(), 1);
+        vm.expectRevert(WelsentQuorumAdmins.InvalidAdminSignature.selector);
+        escrow.setOperator(address(7), one);
+        escrow.setOperator(address(7), signed(adminA, action));
     }
 
     function test_theOwnersListWaitsAsLongAsAnUpgradeAndAdminsCannotStopIt() public {
@@ -1056,13 +1080,13 @@ contract WelsentEscrowAdminTest is EscrowFixture {
         escrow.proposeAdmins(next, 1, signed(adminA, keccak256(abi.encode("PROPOSE_ADMINS", hash))));
     }
 
-    function test_ownershipMovesAfterADay() public {
+    function test_ownershipWaitsAsLongAsAnUpgrade() public {
         vm.prank(owner);
         escrow.transferOwnership(anyone);
         vm.prank(anyone);
-        vm.expectRevert(abi.encodeWithSelector(WelsentQuorumAdmins.ChangeNotDue.selector, block.timestamp + 24 hours));
+        vm.expectRevert(abi.encodeWithSelector(WelsentQuorumAdmins.ChangeNotDue.selector, block.timestamp + 8 days));
         escrow.acceptOwnership();
-        vm.warp(block.timestamp + 24 hours);
+        vm.warp(block.timestamp + 8 days);
         vm.expectRevert(WelsentQuorumAdmins.OnlyPendingOwner.selector);
         escrow.acceptOwnership();
         vm.prank(anyone);
@@ -1196,10 +1220,57 @@ contract WelsentEscrowAdminTest is EscrowFixture {
         vm.expectRevert(abi.encodeWithSelector(WelsentQuorumAdmins.ChangeNotDue.selector, readyAt));
         escrow.applyUpgrade("");
     }
+
+    /// A thief who first announces only its own admins and owner: the owner can cancel both until the last second.
+    function test_aPatientThiefOfTheOwnerKeyIsStopped() public {
+        vm.startPrank(owner);
+        escrow.proposeAdminsByOwner(keys(stranger), 1);
+        escrow.transferOwnership(anyone);
+        uint256 readyAt = escrow.adminsReadyAt();
+        assertEq(escrow.ownerReadyAt(), readyAt);
+        vm.warp(readyAt - 1);
+        vm.stopPrank();
+        vm.prank(anyone);
+        vm.expectRevert(abi.encodeWithSelector(WelsentQuorumAdmins.ChangeNotDue.selector, readyAt));
+        escrow.acceptOwnership();
+        vm.startPrank(owner);
+        escrow.cancelOwnerChange();
+        escrow.cancelAdminsByOwner();
+        vm.stopPrank();
+        vm.warp(readyAt);
+        vm.expectRevert(WelsentQuorumAdmins.NothingPending.selector);
+        escrow.applyAdmins(keys(stranger), 1);
+        vm.prank(anyone);
+        vm.expectRevert(WelsentQuorumAdmins.OnlyPendingOwner.selector);
+        escrow.acceptOwnership();
+    }
 }
 
 /// The deployment's delays per environment.
 contract WelsentEscrowConfigTest is Test, WelsentEscrowConfig {
+    function check() external view {
+        requireSupportedNetwork();
+    }
+
+    /// Called by the test below: both set the same environment variable.
+    function checkNetworks() private {
+        vm.setEnv("WELSENT_MAINNET", "true");
+        uint256[7] memory good = [uint256(8453), 42161, 56, 137, 1, 43114, 10];
+        for (uint256 i = 0; i < 7; i++) {
+            vm.chainId(good[i]);
+            this.check();
+        }
+        uint256[3] memory bad = [uint256(42220), 5042, 100]; // Celo, Arc, Gnosis
+        for (uint256 i = 0; i < 3; i++) {
+            vm.chainId(bad[i]);
+            vm.expectRevert("the escrow is not checked for this network");
+            this.check();
+        }
+        vm.setEnv("WELSENT_MAINNET", "false");
+        vm.chainId(84532);
+        this.check();
+    }
+
     function test_everythingNoticedLeavesBeforeAnUpgrade() public {
         vm.setEnv("WELSENT_MAINNET", "true");
         vm.chainId(8453);
@@ -1218,6 +1289,7 @@ contract WelsentEscrowConfigTest is Test, WelsentEscrowConfig {
         assertEq(implementation.BUCKET(), 1 minutes);
         assertEq(implementation.UPGRADE_DELAY(), 1 hours);
         assertTrue(implementation.isSigningOrigin(keccak256("http://localhost:5190")));
+        checkNetworks();
     }
 }
 

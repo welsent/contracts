@@ -49,7 +49,8 @@ struct RecoveryExecution {
 ///    approvals of at least `threshold` distinct recovery keys and starts the timelock (`DELAY`). The approval challenge
 ///    binds the module and the account but not the chain, so one approval covers the account on every network;
 ///  - recovery ranks above root: a contract cannot tell the owner from a thief with a copy of the same Passkey, so
-///    every key conflict has a winner in bounded time:
+///    every key conflict has a winner in bounded time (2 of 2 excepted: one of its keys, stolen, cancels every recovery
+///    until the root key replaces the pair):
 ///     - starting a recovery voids every operation the root key scheduled and freezes payouts at once (the module calls
 ///       the account's `WelsentRootValidator.voidPlans` and `WelsentMandateValidator.setFrozen`); while it is pending the
 ///       WelsentRootValidator lets the root key only remove a signer, cancel its own plan and exit to the emergency exit

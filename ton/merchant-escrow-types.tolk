@@ -24,12 +24,13 @@ const ERR_NOT_IN_WINDOW = 618
 const ERR_UNKNOWN_SCHEME = 619
 const ERR_OTHER_ASSET = 620            // SendOther names the terms' own asset, or the own jetton wallet is not known yet
 const ERR_NOT_FROZEN = 621
+const ERR_INVALID_AMOUNT = 622
 // Not exceptions: the code of `Finished`, with the rest of the call's value.
 const REFUSED_BUSY = 630               // another operation waits for its proof
 const REFUSED_SEQ = 631
 const REFUSED_AMOUNT = 632             // nothing, or more than what is free
 const REFUSED_NOT_DUE = 633
-const REFUSED_PROOF = 634              // the balance is smaller, or the jetton wallet refuses to send
+const REFUSED_PROOF = 634              // the balance is smaller, or the own jetton wallet refuses to send: nothing left
 const REFUSED_NOTHING_NEW = 635        // an earlier notice already covers as much
 // The escrow: 511, 522–527 admins.tolk, 529–530 quorum-admins.tolk.
 const ERR_NOT_OPERATOR = 640
@@ -46,6 +47,7 @@ const MAX_WELSENT_BPS = 200
 const MAX_PLATFORM_BPS = 5000
 const MAX_GAS_BPS = 2000
 const MAX_HOLD = 604800                // 7 days
+const MAX_AMOUNT = 1 << 100            // more than any jetton has; sums of a few still fit `coins`
 
 const ROLE_ANYONE = 0
 const ROLE_OPERATOR = 1
@@ -119,14 +121,15 @@ struct Account {
     owed: map<address, coins>        // parts the receiver's own jetton wallet refused to send
 }
 
-/// An operation that waits for the jetton wallet's address or for the proof of the balance.
+/// An operation that waits for the jetton wallets' addresses, for the proof of the balance, or for the merchant's wallet to
+/// say that it took the merchant's part.
 struct Pending {
     kind: uint8
     startedAt: uint32
-    lookup: bool                     // the minter has not answered yet
+    stage: uint2                     // 0 — the proof, 1 — the minter, 2 — the merchant's wallet
     amount: coins
-    welsentFee: coins
-    gasSurcharge: coins
+    welsentFee: coins                // in stage 2 — the platform's part, not sent yet
+    gasSurcharge: coins              // in stage 2 — the treasury's part, not sent yet
     budget: coins                    // the caller's TON kept for the transfers
     queryId: uint64
     excessesTo: address
@@ -142,6 +145,7 @@ struct PendingRefund {
 struct ReceiverState {
     terms: Cell<Terms>
     jettonWallet: address?           // the receiver's own wallet of the terms' jetton, as its minter said
+    merchantWallet: address?         // the merchant's wallet of that jetton, as the minter said
     lastRefundTo: address?           // whom a bounced refund is owed to
     counter: uint32                  // of operations, in the jetton transfers' query ids
     reserve: coins                   // TON kept for storage, not the payers'
@@ -154,6 +158,7 @@ struct ReceiverState {
 
 /// The operator: `amount` to the platform (its exact share), the treasury (the fee and the surcharge) and the merchant.
 /// `seq` is the number of movements so far: a call sent twice moves money once. `close`: the receiver keeps no TON.
+/// A jetton's shares leave only after the merchant's wallet took the merchant's part.
 struct (0x57e1e301) Release {
     seq: uint32
     amount: coins
@@ -181,6 +186,7 @@ struct (0x57e1e303) RefundSigned {
 
 /// The operator: TON (null) or another jetton sent here by mistake — whole, to the merchant or the bound payer.
 struct (0x57e1e304) SendOther {
+    seq: uint32
     jettonWallet: address?
     amount: coins
     toPayer: bool
@@ -205,7 +211,7 @@ struct (0x57e1e308) ReleaseCleared {
     amount: coins
 }
 
-/// Anyone: learns the jetton wallet's address ahead.
+/// Anyone: learns the jetton wallets' addresses ahead.
 struct (0x57e1e309) PrepareWallet {
 }
 
@@ -221,8 +227,15 @@ struct (0x57e1e30b) ReleaseFrozen {
     reasonHash: uint256
 }
 
+/// The admins: takes back `amount` of a freeze, also of one that named more than there was (and of what ReleaseFrozen
+/// cleared of it). The money is free again, under the notices it had.
+struct (0x57e1e30c) Unfreeze {
+    amount: coins
+    reasonHash: uint256
+}
+
 type ReceiverAction = Release | RefundPayer | RefundSigned | SendOther | GiveNotice | ReleaseNoticed | PayOwed | ReleaseCleared
-    | PrepareWallet | Freeze | ReleaseFrozen
+    | PrepareWallet | Freeze | ReleaseFrozen | Unfreeze
 
 /// A key and its signature. Scheme 1 — a P-256 Passkey.
 struct KeySignature {
