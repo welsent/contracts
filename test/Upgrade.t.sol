@@ -73,7 +73,26 @@ contract UpgradeTest is KernelFixture {
     /// The modules' version number, raised with every new set of modules: a move goes only to a higher one, so a new set
     /// that kept the earlier number would be refused by the accounts it is meant for. The tests above use a stand-in.
     function test_thisRoundsVersionNumber() public view {
-        assertEq(root.VERSION(), 13);
+        assertEq(root.VERSION(), 14);
+    }
+
+    /// A 2 of 2 pair moves as it is: both start a recovery on the newer module, either one cancels.
+    function test_aTwoOfTwoPairMoves() public {
+        _install(2, _two(recoveryA, recoveryB));
+        _approve(address(root2));
+        _handle(_rootOp(root.upgradeCallData(account, address(root2)), ownerKey));
+        assertEq(recovery2.thresholdOf(account), 2);
+        assertEq(recovery2.keysOf(account).length, 2);
+        (recovery, root, mandate) = (recovery2, root2, mandate2);
+        WelsentRecoveryModule.RecoveryRequest memory request = _request(keccak256("after-the-move"), newOwnerKey);
+        WelsentRecoveryModule.Approval[] memory one = _approvals(request, _one(recoveryA));
+        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 1, 2));
+        recovery.initiate(account, request, one);
+        recovery.initiate(account, request, _approvals(request, _two(recoveryA, recoveryB)));
+        WelsentRecoveryModule.CancelRequest memory cancel =
+            WelsentRecoveryModule.CancelRequest({requestId: request.requestId, validUntil: uint48(block.timestamp + 1 days)});
+        recovery.cancelRecovery(account, cancel, _approvalsOver(recovery.cancelChallenge(account, cancel), _one(recoveryB)));
+        assertEq(recovery.pending(account).readyAt, 0);
     }
 
     /// R3-21 (EVM2-4): an account whose owner took the mandate module off still moves to a newer version (without it).

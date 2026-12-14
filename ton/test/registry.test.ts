@@ -22,8 +22,8 @@ const addressOf = (address: { toRawString(): string }) => WalletAddress.parse(ad
 
 const walletCode = Cell.fromBase64((await compile('welsent_wallet.tolk')).codeBoc64);
 const registryCode = Cell.fromBase64((await compile('welsent_registry.tolk')).codeBoc64);
-// A move goes only to a higher version — the next one is this code as version 15 (the current VERSION is 14).
-const newCode = Cell.fromBase64((await compileWalletVersion(15)).codeBoc64);
+// A move goes only to a higher version — the next one is this code as version 16 (the current VERSION is 15).
+const newCode = Cell.fromBase64((await compileWalletVersion(16)).codeBoc64);
 const newHash = BigInt(`0x${newCode.hash().toString('hex')}`);
 const oldCode = Cell.fromBase64((await compile('v7_welsent_wallet.tolk')).codeBoc64);
 const oldHash = BigInt(`0x${oldCode.hash().toString('hex')}`);
@@ -59,7 +59,7 @@ const walletAddress = contractAddress(0, { code: toWallet(walletCode), data: toW
 const wallet = Address.parse(walletAddress.toRawString());
 await relayer.send({ to: wallet, value: toNano('1'), init: { code: walletCode, data }, bounce: false });
 const version = async () => (await blockchain.provider(wallet).get('version', [])).stack.readNumber();
-ok(`a wallet of the latest code with the registry (version ${await version()})`, (await version()) === 14);
+ok(`a wallet of the latest code with the registry (version ${await version()})`, (await version()) === 15);
 
 let nonce = 0n;
 const upgrade: TonRootAction[] = [{ kind: 'SetCode', code: toWallet(newCode) }];
@@ -86,8 +86,8 @@ const approvedAt = async () => {
 
 ok('a SetCode under a signature alone waits the delay (420)', (await exitAt(relayer, wallet, toSandbox(signedRoot(upgrade)))) === 420);
 ok('the registry forwards no code it has not approved (602)', (await forward()) === 602);
-ok('only the owner proposes (600)', (await exitAt(relayer, registrySandbox, toSandbox(registryProposeBody(newHash, 15)))) === 600);
-ok('the cold key proposes it with its version', (await exitAt(cold, registrySandbox, toSandbox(registryProposeBody(newHash, 15)))) === 0 && (await approvedAt()) === blockchain.now! + DAY);
+ok('only the owner proposes (600)', (await exitAt(relayer, registrySandbox, toSandbox(registryProposeBody(newHash, 16)))) === 600);
+ok('the cold key proposes it with its version', (await exitAt(cold, registrySandbox, toSandbox(registryProposeBody(newHash, 16)))) === 0 && (await approvedAt()) === blockchain.now! + DAY);
 // An older code (v7, ton/legacy/) approved too: the wallet never moves back to it at once.
 ok('… and an older one', (await exitAt(cold, registrySandbox, toSandbox(registryProposeBody(oldHash, 7)))) === 0);
 blockchain.now! += DAY - 60;
@@ -110,10 +110,10 @@ ok('only the wallet\'s registry may claim an approval (431)', (await exitAt(rela
   await relayer.send({ to: plainAddress, value: toNano('1'), init: { code: walletCode, data: plain }, bounce: false });
   ok('a wallet without a registry takes no approval (431)', (await exitAt(relayer, plainAddress, fakeApproval)) === 431);
 }
-ok('still the same version', (await version()) === 14);
-ok('an approved older version is no move at once (420)', (await forwardToWallet([{ kind: 'SetCode', code: toWallet(oldCode) }], oldHash)) === 420 && (await version()) === 14);
+ok('still the same version', (await version()) === 15);
+ok('an approved older version is no move at once (420)', (await forwardToWallet([{ kind: 'SetCode', code: toWallet(oldCode) }], oldHash)) === 420 && (await version()) === 15);
 
-ok('through the registry the owner\'s SetCode of a newer version applies at once', (await forwardToWallet()) === 0 && (await version()) === 15);
+ok('through the registry the owner\'s SetCode of a newer version applies at once', (await forwardToWallet()) === 0 && (await version()) === 16);
 
 // A cancelled (revoked) version is forwarded no more.
 ok('the cold key revokes it', (await exitAt(cold, registrySandbox, toSandbox(registryCancelBody(newHash)))) === 0 && (await approvedAt()) === 0);

@@ -73,7 +73,7 @@ Each invariant holds against every attacker above unless its line names an accep
 | ID | Invariant | Where |
 |---|---|---|
 | K1 | A recovery never moves funds: it changes only the root key and the mandate signers, and clears the exit address (R3-13) | `WelsentRecoveryModule`, every wallet |
-| K2 | At most one pending recovery; it is cancelled only by the recovery keys or resolved with the root key; the root key alone cannot cancel it | same |
+| K2 | At most one pending recovery; it is cancelled only by the recovery keys (at the threshold; under 2 of 2 either one alone, which starts nothing by itself) or resolved with the root key; the root key alone cannot cancel it | same |
 | K3 | While a recovery is pending: no payouts, no plan, no move, no key change, no uninstall; the root key can only exit (to the exit address in effect before), remove a signer or cancel its own plans | same |
 | K4 | A recovery key never becomes the root key or a signer (R3-18), and `resolve` never re-keys from blind signatures (R3-9) | same |
 

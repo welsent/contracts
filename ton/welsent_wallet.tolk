@@ -43,14 +43,14 @@ tolk 1.4.2
 //    which forwards the owner's signed root operation with the hash and version of a code it approved
 //    (ExecuteApprovedUpgradeV2): exactly that code, a version above VERSION, no recovery pending. Any other code waits
 //    the owner's delay.
-//  - Recovery: recovery Passkeys (1 of 1 or 2 of 3) start a 24-hour timelock; afterwards anyone may execute it: the new
+//  - Recovery: recovery Passkeys (1 of 1, 2 of 3 or 2 of 2) start a 24-hour timelock; afterwards anyone may execute it: the new
 //    Passkey becomes the root key and the only signer. The approvals sign the EVM RecoveryModule challenges of the scope
 //    set with the keys (a module and account; none — this wallet), so one approval per recovery Passkey covers every
 //    network.
 //  - Recovery ranks above root: starting a recovery voids every plan of the root key and a proposed exit address, and
 //    stops payouts while it is pending; meanwhile a signed root operation may only remove a signer, cancel a plan or
 //    exit, and the recovery keys cannot be changed. The root key cannot cancel a recovery (CancelRecovery is refused);
-//    the recovery keys cancel it at the threshold (CancelRecoveryByKeys). A pending request is never replaced. The root
+//    the recovery keys cancel it at the threshold (CancelRecoveryByKeys; under 2 of 2 either one). A pending request is never replaced. The root
 //    key and the recovery keys together decide at once (Resolve: a new root key and/or new recovery keys; it cancels a
 //    pending recovery).
 //  - Exit address: proposed by a root operation signed in the signing window (ProposeSafeAddress, never through a
@@ -71,7 +71,7 @@ const ITEM_TYPEHASH = 0x957b65d731fda3e84986745a497b19574fb230ac3b561c1282776568
 // keccak256("TonRootOperation(uint256 chainId,bytes32 wallet,uint256 nonce,uint48 validUntil,bytes32 actionsHash)")
 const ROOT_TYPEHASH = 0x292cfdf91f33210a248739a047bce7d658cbc0e0d1106b8e84d0bd9454e6df5b
 const MAX_SIGNERS = 10
-const VERSION = 14
+const VERSION = 15
 const FEE_CAP_DIVISOR = 20                   // the fee leg is at most a twentieth of the item's amount…
 // …plus a fixed allowance — 1 TON on a TON item, 1 000 000 base units (1 unit of a 6-decimal jetton) on a jetton item,
 // whatever the jetton's decimals: a small payout can carry its whole network fee, with no minimum amount.
@@ -1004,7 +1004,7 @@ fun applyActions(mutate storage: WalletStorage, actions: map<uint8, cell>, sched
                 contract.setCodePostponed(action.code);
             }
             SetRecoveryKeys => {
-                // Fixed policies only: 1 of 1, 2 of 3; scope both zero or both set. Never while a recovery is pending.
+                // Fixed policies only: 1 of 1, 2 of 3, 2 of 2; scope both zero or both set. Never while a recovery is pending.
                 assert ((action.scopeModule == 0) == (action.scopeAccount == 0)) throw ERR_POLICY;
                 var state = storage.recoveryState();
                 assert (state.pending == null) throw ERR_RECOVERY_PENDING;
@@ -1131,20 +1131,30 @@ fun recoveryChallenge(state: RecoveryState, request: RecoveryRequest, terms: Rec
     return keccak4(a.endCell().beginParse(), b.endCell().beginParse(), c.endCell().beginParse(), beginCell().endCell().beginParse());
 }
 
-/// The recovery keys and their policy (fixed: 1 of 1, 2 of 3); the scope stays.
+/// The number of keys, at most 4.
+fun keyCount(keys: map<uint256, P256Key>): int {
+    var count = 0;
+    var key = keys.findFirst();
+    while (key.isFound & (count < 4)) {
+        count += 1;
+        key = keys.iterateNext(key);
+    }
+    return count;
+}
+
+/// The recovery keys and their policy (fixed: 1 of 1, 2 of 3, 2 of 2); the scope stays.
 /// `rootId`, `signers`, `heirId` (0 — none): no recovery key may be the root key, a mandate signer or the root key a
 /// Resolve installs — a recovery key that is also the root key would make one signature both sides of a Resolve (R3-9).
 fun setRecoveryKeys(mutate state: RecoveryState, threshold: uint8, keys: map<uint256, P256Key>, rootId: uint256, signers: map<uint256, P256Key>, heirId: uint256) {
-    var count = 0;
+    val count = keyCount(keys);
     var key = keys.findFirst();
     while (key.isFound) {
         // Each key under its own id: approvals are counted by the id of the key that signed (audit/INTERNAL_REVIEW.md R3-1).
         assert (key.getKey() == keyId(key.loadValue())) throw ERR_KEY_ID;
         assert ((key.getKey() != rootId) & !signers.exists(key.getKey()) & (key.getKey() != heirId)) throw ERR_KEY_ROLE;
-        count += 1;
         key = keys.iterateNext(key);
     }
-    assert (((threshold == 1) & (count == 1)) | ((threshold == 2) & (count == 3))) throw ERR_POLICY;
+    assert (((threshold == 1) & (count == 1)) | ((threshold == 2) & ((count == 2) | (count == 3)))) throw ERR_POLICY;
     state.threshold = threshold;
     state.keys = keys;
 }
@@ -1182,7 +1192,7 @@ fun WalletStorage.voidPlans(mutate self) {
     self.writeRoot(self.rootKey(), createEmptyMap<uint256, uint48>(), settings);
 }
 
-/// The recovery keys, at the threshold, stop the pending recovery; payouts resume, the plans stay void.
+/// The recovery keys, at the threshold (under 2 of 2 — either one), stop the pending recovery; payouts resume, the plans stay void.
 fun cancelRecoveryByKeys(msg: CancelRecoveryByKeys) {
     var storage = WalletStorage.load();
     var state = storage.recoveryState();
@@ -1197,7 +1207,8 @@ fun cancelRecoveryByKeys(msg: CancelRecoveryByKeys) {
         beginCell().storeUint(request.requestId, 256).storeUint(request.validUntil, 256).endCell().beginParse(),
         beginCell().endCell().beginParse(), beginCell().endCell().beginParse(),
     );
-    assert (countApprovals(state, challenge, msg.approvals) >= state.threshold) throw ERR_NOT_ENOUGH_APPROVALS;
+    val needed = keyCount(state.keys) == 2 ? 1 : state.threshold as int;
+    assert (countApprovals(state, challenge, msg.approvals) >= needed) throw ERR_NOT_ENOUGH_APPROVALS;
     state.pending = null;
     storage.recovery = state.toCell();
     storage.save();
@@ -1217,6 +1228,9 @@ fun keysHashOf(keys: map<uint256, P256Key>): uint256 {
     val header = beginCell().storeUint(32, 256).storeUint(count, 256).endCell().beginParse();
     if (count == 1) {
         return keccak2(header, parts.get(0).loadValue().beginParse());
+    }
+    if (count == 2) {
+        return keccak4(header, parts.get(0).loadValue().beginParse(), parts.get(1).loadValue().beginParse(), beginCell().endCell().beginParse());
     }
     assert (count == 3) throw ERR_POLICY;
     return keccak4(header, parts.get(0).loadValue().beginParse(), parts.get(1).loadValue().beginParse(), parts.get(2).loadValue().beginParse());

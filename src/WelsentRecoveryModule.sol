@@ -43,7 +43,8 @@ struct RecoveryExecution {
 ///
 /// Recovery Passkeys of an account (its RECOVERY credentials, set by the account itself — i.e. by its root key) can
 /// replace the account's Wallet signing authority, never move funds:
-///  - a fixed policy: 1 of 1 or 2 of 3 (`threshold`); the delay is fixed at deployment (`DELAY`);
+///  - a fixed policy: 1 of 1, 2 of 3 or 2 of 2; the delay is fixed at deployment (`DELAY`). 2 of 2 is for two servers that
+///    start a recovery only together: either of them alone cancels it;
 ///  - `initiate` takes a recovery request — the new owner Passkey, a unique id and an expiry — with WebAuthn
 ///    approvals of at least `threshold` distinct recovery keys and starts the timelock (`DELAY`). The approval challenge
 ///    binds the module and the account but not the chain, so one approval covers the account on every network;
@@ -54,7 +55,7 @@ struct RecoveryExecution {
 ///       WelsentRootValidator lets the root key only remove a signer, cancel its own plan and exit to the emergency exit
 ///       address;
 ///     - the root key cannot cancel a recovery: only the recovery keys can, at the same threshold
-///       (`cancelRecovery`, any of them), and a pending request is never replaced — only cancelled;
+///       (`cancelRecovery`, any of them; under 2 of 2 — one is enough), and a pending request is never replaced — only cancelled;
 ///     - the root key and the recovery keys together decide at once (`resolve`): a new root key and/or new recovery keys,
 ///       the pending recovery cancelled, every scheduled operation void, payouts unfrozen — a thief with one kind of key
 ///       loses for sure;
@@ -251,7 +252,8 @@ contract WelsentRecoveryModule {
         _freeze(account, true, true);
     }
 
-    /// The recovery keys, at the account's threshold (any of them), stop the pending recovery `request.requestId`.
+    /// The recovery keys, at the account's threshold (any of them; under 2 of 2 — either one), stop the pending recovery
+    /// `request.requestId`.
     /// Payouts resume; what the root key had scheduled stays void. Anyone may submit.
     function cancelRecovery(address account, CancelRequest calldata request, Approval[] calldata approvals) external {
         uint8 threshold = thresholdOf[account];
@@ -259,6 +261,7 @@ contract WelsentRecoveryModule {
         Pending storage current = pendingOf[account];
         if (current.readyAt == 0 || current.requestId != request.requestId) revert NoPendingRecovery(account);
         if (block.timestamp > request.validUntil) revert RequestExpired(request.requestId);
+        if (threshold == 2 && keyList[account].length == 2) threshold = 1;
         _requireApprovals(account, cancelChallenge(account, request), approvals, threshold);
         _cancelPending(account);
         _freeze(account, false, false);
@@ -461,8 +464,8 @@ contract WelsentRecoveryModule {
     /// recovery key that is also the root key would make one signature both sides of `resolve` (R3-9). Keys copied from a
     /// predecessor module are not checked again.
     function _setKeys(address account, uint8 threshold, bytes32[2][] memory keys, bool checkRoles, bytes32 newX, bytes32 newY) internal {
-        // The two fixed policies: 1 of 1, 2 of 3.
-        if (!((threshold == 1 && keys.length == 1) || (threshold == 2 && keys.length == 3))) {
+        // The fixed policies: 1 of 1, 2 of 3, 2 of 2.
+        if (!((threshold == 1 && keys.length == 1) || (threshold == 2 && (keys.length == 2 || keys.length == 3)))) {
             revert InvalidPolicy(threshold, keys.length);
         }
         uint256 epoch = epochOf[account] + 1;

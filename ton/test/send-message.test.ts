@@ -106,7 +106,7 @@ const strangerExit = await root(stranger, [sendTon]);
 ok(`another Passkey refused (exit ${strangerExit} = 403)`, strangerExit === 403);
 
 // 5. v3 → the current code by SetCode; the address and state stay. The v3 code applies a SetCode at once.
-ok(`SetCode → the latest (exit ${await root(owner, [{ kind: 'SetCode', code: toWallet.cell(latestCode) }])})`, (await version()) === 14);
+ok(`SetCode → the latest (exit ${await root(owner, [{ kind: 'SetCode', code: toWallet.cell(latestCode) }])})`, (await version()) === 15);
 
 // 6. The root timelock (audit/INTERNAL_REVIEW.md X-1): a SendMessage under a signature alone is refused; scheduled,
 //    anyone sends it 24 hours later without a signature, once.

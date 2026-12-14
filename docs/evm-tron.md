@@ -52,7 +52,7 @@ Kinds of operations:
 | Scheduled root operation | `WelsentRootValidator` | root Passkey signs `schedule(keccak256(callData))` | the exact callData runs once, from the owner's delay on, for 7 days, without a further signature |
 | Exit | `WelsentRootValidator` | root Passkey | transfers to the account's exit address only; at once, also during a recovery |
 | Move to a newer version | `WelsentRootValidator` | root Passkey | the exact `upgradeCallData` batch; at once, only to a version `WelsentRegistry` approved |
-| Recovery | `WelsentRecoveryModule` (called directly) | recovery Passkeys (1 of 1 or 2 of 3) | new root key after `DELAY` |
+| Recovery | `WelsentRecoveryModule` (called directly) | recovery Passkeys (1 of 1, 2 of 3 or 2 of 2) | new root key after `DELAY` |
 
 ### 1.2 The TRON wallet
 
@@ -87,7 +87,7 @@ off-chain service holding the executor key.
 | Owner (root key) | The customer's Passkey (P-256 WebAuthn) | Immediately: remove a signer, cancel its plan, schedule, raise its delay, propose an exit address (in the signing window), exit to the exit address, move to an approved newer version. After its delay: any whitelisted call (transfers, signers, treasury, recovery keys, root key, module install/uninstall; TRON: any call, including `upgradeTo` of any wallet implementation) | Run Kernel administration (`upgradeTo`, `changeRootValidator` outside the move, other modules, hooks, delegatecall); sign ERC-1271 messages; cancel a recovery; act (except exit, signer removal and plan cancellation) while a recovery is pending |
 | Mandate signer | A Passkey registered by the owner | Sign mandates; items to known recipients; items to new recipients when signed in the signing window; forget a recipient | Exceed the signed item; send a fee anywhere but the treasury or above the cap |
 | Known-only signer | A P-256 key added with `addKnownOnlySigner` (a company server key) | As a signer, but only items to recipients already known; forget a recipient | Pay or add a recipient that is not known, whatever its clientDataJSON says |
-| Recovery keys | 1 of 1 or 2 of 3 recovery Passkeys | Start a recovery (approvals at the threshold); cancel a pending recovery (at the threshold) | Move funds; shorten `DELAY`; replace a pending request |
+| Recovery keys | 1 of 1 or 2 of 3 recovery Passkeys, or 2 of 2 server keys | Start a recovery (approvals at the threshold); cancel a pending recovery (at the threshold; under 2 of 2 either one alone) | Move funds; shorten `DELAY`; replace a pending request |
 | Root key + recovery keys together | Both | `resolve`: new root key and/or new recovery keys at once, pending recovery cancelled, plans voided | — |
 | Executor | Welsent hot key (ECDSA) | Submit payout sets the signers signed (EVM: sign `executorDigest`; TRON: be `msg.sender` of `executeMandates`) | Move anything without a signed item; choose a paymaster other than the two; alter the treasury or the call |
 | Executors admins | 1..8 admin Passkeys of a `WelsentExecutors` | Name the executor for every wallet of the environment, at once; propose/cancel the admin list | Sign anything for a wallet |
@@ -275,7 +275,7 @@ no return value or a word equal to 1, with a gas cap; native transfers use `call
 
 `mandateValidator`, `recoveryModule` (the only installable modules), `registry`, `DEFAULT_DELAY` (≤ 72 h),
 `MIN_DELAY` (non-zero, ≤ default), up to 24 per-chain unsponsored caps; `paymaster` and `welsentPaymaster` are read from
-the mandate validator. Constants: `MAX_DELAY = 72 hours`, `WINDOW = 7 days`, `VERSION() = 11`.
+the mandate validator. Constants: `MAX_DELAY = 72 hours`, `WINDOW = 7 days`, `VERSION() = 14`.
 
 ### State
 
@@ -403,7 +403,8 @@ off still moves; the recovery module's two only when installed):
 
 Immutables: `mandateValidator`, `DELAY` (non-zero). Per account: `thresholdOf` (0 — not installed), `epochOf`,
 key epochs, `keyList`, `pendingOf = {requestId, newX, newY, authenticatorIdHash, readyAt}`, `requestUsed[requestId]`.
-Policies: threshold 1 with exactly 1 key, or 2 with exactly 3 keys (`InvalidPolicy`); no duplicate keys.
+Policies: threshold 1 with exactly 1 key, or 2 with exactly 2 or 3 keys (`InvalidPolicy`); no duplicate keys. 2 of 2 is
+for two servers that recover an owner only together: both start a recovery, either one cancels it.
 
 ### Entry points
 
@@ -413,7 +414,7 @@ Policies: threshold 1 with exactly 1 key, or 2 with exactly 3 keys (`InvalidPoli
 | `onUninstall` | account | installed, no pending recovery | `thresholdOf = 0`, epoch bump |
 | `setRecoveryKeys(threshold, keys)` | account (root plan) | installed, no pending recovery | new keys, epoch bump |
 | `initiate(account, request, approvals)` | anyone | installed; new key non-zero; `now ≤ validUntil`; `requestId` unused; no pending recovery; ≥ threshold approvals of `recoveryChallenge` | pending with `readyAt = now + DELAY`; as the account: `rootValidator.voidPlans()` and, if the mandate module is installed, `setFrozen(true)` |
-| `cancelRecovery(account, {requestId, validUntil}, approvals)` | anyone | pending with that id; not expired; ≥ threshold approvals of `cancelChallenge` | pending deleted; `setFrozen(false)`; plans stay void |
+| `cancelRecovery(account, {requestId, validUntil}, approvals)` | anyone | pending with that id; not expired; ≥ threshold approvals of `cancelChallenge` (one under 2 of 2) | pending deleted; `setFrozen(false)`; plans stay void |
 | `resolve(account, request, keys, rootApproval, approvals)` | anyone | not expired; id unused; new root and/or `threshold ≠ 0` with `keccak256(abi.encode(keys)) == keysHash`; the current root key and ≥ threshold recovery keys signed `resolveChallenge` | id used; pending cancelled; new keys; new root (as `execute`) or else `voidPlans` + unfreeze |
 
 > `resolve` (EVM and TRON): the root key's approval must be signed in the signing window (`NotInSigningWindow`), and no recovery key may be the root key, a mandate signer or the new root key — also for `setRecoveryKeys` and the module's install (`KeyHoldsAnotherRole`, R3-9). And the other way (R3-18): a recovery's new key, a `resolve`'s new root key beside unchanged recovery keys, the owner's new root key (`KeyIsARecoveryKey` in the root validator; TRON `setRootKey`) and, on TRON, a new signer are never a recovery key; a root key that already is one is refused as the root side of `resolve`.
@@ -466,7 +467,7 @@ no registry).
 `signingOrigin0..3`, `registry`, `DEFAULT_ROOT_DELAY` (≤ 72 h), `MIN_ROOT_DELAY` (non-zero, ≤ default),
 `RECOVERY_DELAY` (non-zero), up to four fee tokens (`address(0)` = TRX), `allowances`, `NATIVE_MAX`, one to four
 executors registries. Constants: `MAX_ROOT_DELAY = 72 hours`, `ROOT_WINDOW = 7 days`, `FEE_CAP_DIVISOR = 20`,
-`MAX_ALLOWANCE_TOKENS = 10`, `VERSION() = 14`.
+`MAX_ALLOWANCE_TOKENS = 10`, `VERSION() = 15`.
 
 ### Mandates — `executeMandates()`
 
@@ -555,7 +556,8 @@ executor directly.
 
 ### Recovery
 
-Same policies, challenges and rules as `WelsentRecoveryModule`, with `RECOVERY_DELAY`: `initiateRecovery`,
+Same policies, challenges and rules as `WelsentRecoveryModule` (`recoveryKeyCount` tells 2 of 2 from 2 of 3; zero — keys set
+by an earlier implementation, which had no 2 of 2), with `RECOVERY_DELAY`: `initiateRecovery`,
 `cancelRecovery`, `resolve`, `executeRecovery`. The challenges use the scope: `(recoveryScopeModule,
 recoveryScopeAccount)` if set (both or neither — `InvalidScope`), else the wallet as both. Scoped to the owner's EVM
 recovery module and account, the challenge equals the EVM module's, so one approval per recovery key serves both.
@@ -758,9 +760,9 @@ their inputs (profile, registry owner, executors registries, paymaster signer, �
 | `WelsentAllowances` | `welsent.allowances.v1` | owner, delay |
 | `WelsentExecutors` | `welsent.executors.v2` | owner, executor, admins |
 | `WelsentPaymaster` / proxy | `welsent.paymaster-implementation.v1` / `welsent.paymaster.v1` | — / implementation, owner, signer |
-| `WelsentMandateValidator` | `welsent.mandate-validator.v13` | Pimlico paymaster, Welsent paymaster, origins, allowances, native maxima, executors registries |
-| `WelsentRecoveryModule` | `welsent.recovery-module.v15` | mandate validator, recovery delay |
-| `WelsentRootValidator` | `welsent.root-validator.v13` | mandate validator, recovery module, registry, default delay, minimum delay, unsponsored caps |
+| `WelsentMandateValidator` | `welsent.mandate-validator.v14` | Pimlico paymaster, Welsent paymaster, origins, allowances, native maxima, executors registries |
+| `WelsentRecoveryModule` | `welsent.recovery-module.v16` | mandate validator, recovery delay |
+| `WelsentRootValidator` | `welsent.root-validator.v14` | mandate validator, recovery module, registry, default delay, minimum delay, unsponsored caps |
 | `WelsentAcquiringEscrow` | `welsent.acquiring-escrow.v9` | owner, operator, `0xff`, admins |
 | `WelsentEscrow` / proxy | `welsent.escrow-implementation.v10` / `welsent.escrow.v10` | `0xff`, delays, origins / implementation, `initialize(owner, operator, admins, threshold)` |
 | `WelsentAccessKeyBackup` | `welsent.access-key-backup.v1` | — |

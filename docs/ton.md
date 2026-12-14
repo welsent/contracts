@@ -5,7 +5,7 @@ text and the code disagree, the code is right.
 
 | File | Contract | Purpose |
 |---|---|---|
-| `ton/welsent_wallet.tolk` | WelsentWallet (`VERSION = 14`) | A company's wallet controlled by P-256 Passkeys: payouts by signed mandates, root operations of the owner's Passkey, recovery |
+| `ton/welsent_wallet.tolk` | WelsentWallet (`VERSION = 15`) | A company's wallet controlled by P-256 Passkeys: payouts by signed mandates, root operations of the owner's Passkey, recovery |
 | `ton/welsent_escrow.tolk` | Escrow | Invoice payments: forwards the operator's and admins' calls to a per-payment receiver, deploying it |
 | `ton/welsent_escrow_receiver.tolk` | Receiver | Holds one payment (TON or jettons) and moves it only on the escrow's call |
 | `ton/escrow-types.tolk` | — | Messages, terms and storage types shared by the escrow and the receiver |
@@ -49,7 +49,7 @@ Out of scope: `ton/legacy/` (sources of earlier wallet versions, used by tests o
 |---|---|---|
 | Owner (root key) | The company owner's Passkey | Sign root operations; take part in `Resolve` |
 | Signer | A Passkey, or a company server's P-256 key flagged known-only | Sign mandate items (payouts) |
-| Recovery keys | 1 of 1 or 2 of 3 recovery Passkeys of the owner | Start, cancel (at the threshold) and, with the root key, resolve a recovery |
+| Recovery keys | 1 of 1 or 2 of 3 recovery Passkeys of the owner, or 2 of 2 server keys | Start, cancel (at the threshold; under 2 of 2 either one alone) and, with the root key, resolve a recovery |
 | Executor | Welsent's off-chain service | Submit mandate items. It cannot create or alter a signed item |
 | Treasury | Welsent's fee address, set in the wallet's settings | The only destination of a mandate's fee leg; the destination of escrow fees (from the terms) |
 | Escrow operator | Welsent's off-chain service | Release payments; refund bound payments; disable itself |
@@ -125,7 +125,7 @@ earlier code take this code by `SetCode` and keep its state.
 | `0x57e1c006` | `ExecuteApprovedUpgrade` | The version registry | A root operation without a version number: handled as `ExecuteRoot` with no immediate `SetCode` |
 | `0x57e1c00a` | `ExecuteApprovedUpgradeV2` | The version registry | A root operation with an approved code hash and version (3.7) |
 | `0x57e1c007` | `ApplySafeAddress` | Anyone | The proposed exit address takes effect once due |
-| `0x57e1c008` | `CancelRecoveryByKeys` | Anyone | Recovery keys at the threshold cancel the pending recovery |
+| `0x57e1c008` | `CancelRecoveryByKeys` | Anyone | Recovery keys at the threshold (under 2 of 2 — either one) cancel the pending recovery |
 | `0x57e1c009` | `Resolve` | Anyone | Root key and recovery keys together replace the root key and/or the recovery keys at once |
 | `0x57e1c00c` | `ExecutorFromRegistry` | The linked executors registry | Sets the executor (3.10) |
 | `0x57e1c00d` | `LinkRegistry` | — | Refused (446) since v14; earlier code linked an unlinked wallet to any registry, once |
@@ -203,7 +203,7 @@ R3-14).
 | `0x03` | `SetRootKey {key}` | No | New root key; every plan void |
 | `0x04` | `SetExecutor` | Refused (445) | Refused (445) |
 | `0x05` | `SetCode {^code}` | Only a registry-approved code with a higher version, no recovery pending (3.7) | `setCodePostponed` |
-| `0x06` | `SetRecoveryKeys {threshold, keys, scopeModule, scopeAccount}` | No | 1 of 1 or 2 of 3 only, scope both zero or both set (410); not while a recovery is pending (433) |
+| `0x06` | `SetRecoveryKeys {threshold, keys, scopeModule, scopeAccount}` | No | 1 of 1, 2 of 3 or 2 of 2 only, scope both zero or both set (410); not while a recovery is pending (433) |
 | `0x07` | `RemoveRecoveryKeys` | No | Not while pending (433) |
 | `0x08` | `CancelRecovery` | Refused (434) | Refused (434) |
 | `0x09` | `SendMessage {mode: uint8, ^message}` | No | `sendRawMessage` of any MessageRelaxed; mode +32 refused (418) |
@@ -267,7 +267,7 @@ a recovery key are skipped, and an invalid assertion from a recovery key fails t
 - **`ExecuteRecovery`** — anyone, after `readyAt` (416), with no upper bound: the new key becomes the root key and the
   only signer, all known-only flags are cleared, plans are void, the exit address and its proposal are cleared
   (audit/INTERNAL_REVIEW.md R3-13: one a thief planted would outlive him; the new owner proposes one again under the delay) (so does a `Resolve` with a new root key). Treasury, known recipients, registries and recovery keys stay.
-- **`CancelRecoveryByKeys`** — the threshold of recovery keys over `cancel` for the pending `requestId` (415, 401,
+- **`CancelRecoveryByKeys`** — the threshold of recovery keys (under 2 of 2 — one) over `cancel` for the pending `requestId` (415, 401,
   414). The root key cannot cancel a recovery in any way.
 - **`Resolve`** — the root key's approval (437 if the key is not the root key) and the threshold of recovery keys over
   `resolve`; not expired, `requestId` unused (shared with recovery requests). It sets a new root key (if `newX/newY` is
@@ -287,7 +287,7 @@ for good (audit/INTERNAL_REVIEW.md R3-11); a wallet made without a registry keep
 ### 3.10 Get-methods
 
 `rootNonce`, `isSigner(x, y)`, `isUsed(leaf)`, `rootKey() → (x, y)`, `executor`, `executors() → (backup?, primaryRevoked)`
-(unused fields), `executorsRegistry`, `version` (13), `recoveryState() → (threshold, scopeModule, scopeAccount,
+(unused fields), `executorsRegistry`, `version` (15), `recoveryState() → (threshold, scopeModule, scopeAccount,
 pendingRequestId, pendingReadyAt)`, `scheduledReadyAt(actionsHash)`, `isRecoveryKey(x, y)`, `rootDelay`,
 `safeAddress`, `safeProposal() → (safe?, readyAt)`, `treasury`, `isKnownOnlySigner(x, y)`,
 `isKnownRecipient(accountId)`.
@@ -613,17 +613,18 @@ npx tsx deploy/ton/compile.ts welsent_wallet.tolk   # prints BoC size and code h
 
 Tests build every message with `signing/` (`ton.ts`, `ton-escrow.ts`, `ton-executors.ts`) and check exact exit codes:
 `wallet.test.ts`, `wallet-v12.test.ts` (known recipients), `send-message.test.ts`, `recovery.test.ts`,
-`recovery-v11.test.ts` (recovery above root, exit address, executors registry), `registry.test.ts`, `escrow.test.ts`
+`recovery-v11.test.ts` (recovery above root, the recovery policies and 2 of 2, exit address, executors registry), `registry.test.ts`, `escrow.test.ts`
 and `merchant-escrow.test.ts` (with the reference jetton; the last builds its messages itself and ends with random
 sequences against a model of the money: `FUZZ_RUNS`, `FUZZ_STEPS`, `FUZZ_SEED`). Several start from `ton/legacy/` code and move to the current code by `SetCode`.
 
-`artifacts/ton/` holds `welsent_wallet-v1.json` … `welsent_wallet-v14.json` (BoC and code hash of every wallet code a
-wallet may run; v13 is `ton/legacy/v13_welsent_wallet.tolk`), `welsent_escrow.json` and `welsent_escrow_receiver.json`.
+`artifacts/ton/` holds `welsent_wallet-v1.json` … `welsent_wallet-v15.json` (BoC and code hash of every wallet code a
+wallet may run; v13 and v14 are in `ton/legacy/`), `welsent_escrow.json` and `welsent_escrow_receiver.json`.
 Code hashes of the current sources with Tolk 1.4.2:
 
 | Contract | Code hash |
 |---|---|
-| `welsent_wallet.tolk` (v14) | `81fda4f2e99bf5097e1ba20a190940a6bdf397a2193ee5eb9d7b4062c89ce854` |
+| `welsent_wallet.tolk` (v15) | `c86ba752539d96c752bddb5e1b187240287ad059b5715c521d18410ab7027b48` |
+| `legacy/v14_welsent_wallet.tolk` | `81fda4f2e99bf5097e1ba20a190940a6bdf397a2193ee5eb9d7b4062c89ce854` |
 | `legacy/v13_welsent_wallet.tolk` | `8d1fed86020fcfed6ab16e9ff949679c30a5a2f421091384e3285a24a4898bdb` |
 | `welsent_escrow.tolk` | `33fdee83938098c1fdb4797e1bdf48c4dd71fc9c4bd6bea9469382b64b68c907` |
 | `welsent_escrow_receiver.tolk` | `4269f8371eb6f6330ebb0704b682b2c2f0baa767566d472f25723733ad3450be` |

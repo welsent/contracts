@@ -447,7 +447,7 @@ contract WelsentWalletTest is Test {
         // The proxy's init code is the same for every wallet: the address does not commit to the code.
         assertEq(factory.initCodeHash(), keccak256(type(WelsentWalletProxy).creationCode));
         assertEq(wallet.implementation(), factory.implementation());
-        assertEq(wallet.VERSION(), 14);
+        assertEq(wallet.VERSION(), 15);
         WelsentWallet implementation = WelsentWallet(payable(factory.implementation()));
         vm.expectRevert(WelsentWallet.AlreadyInitialized.selector);
         implementation.initialize(address(this), address(0), treasury, bytes32(uint256(1)), bytes32(uint256(2)));
@@ -948,7 +948,7 @@ contract WelsentWalletTest is Test {
 
     /// An implementation the registry approved — one signature, no delay; any other code waits the owner's delay.
     function test_anApprovedVersionAtOnce() public {
-        WelsentWallet next = new WelsentWalletVersion(_origins(), address(registry), _fees(), 15);
+        WelsentWallet next = new WelsentWalletVersion(_origins(), address(registry), _fees(), 16);
         WelsentWallet.Call[] memory upgrade = _calls(address(wallet), abi.encodeCall(WelsentWallet.upgradeTo, (address(next))));
         uint48 validUntil = uint48(block.timestamp + 10 minutes);
         WebAuthn.WebAuthnAuth memory auth = _webAuthn(owner, _digest(upgrade, validUntil));
@@ -970,7 +970,7 @@ contract WelsentWalletTest is Test {
         (bytes32 x, bytes32 y) = _key(owner);
         assertTrue(wallet.isRootKey(x, y));
         // Carried along with anything else, it is an ordinary root operation.
-        WelsentWallet next2 = new WelsentWalletVersion(_origins(), address(registry), _fees(), 16);
+        WelsentWallet next2 = new WelsentWalletVersion(_origins(), address(registry), _fees(), 17);
         registry.propose(address(next2));
         vm.warp(block.timestamp + 1 days);
         WelsentWallet.Call[] memory pair = new WelsentWallet.Call[](2);
@@ -1185,6 +1185,155 @@ contract WelsentWalletTest is Test {
         vm.expectRevert(WelsentWallet.NoPendingRecovery.selector);
         wallet.executeRecovery();
         _single(_item(address(token), 1e6, 0, keccak256("after-cancel")), owner); // payouts resume
+    }
+
+    function _pair(uint256 a, uint256 b) internal pure returns (uint256[] memory list) {
+        list = new uint256[](2);
+        (list[0], list[1]) = (a, b);
+    }
+
+    function _setKeys(uint8 threshold, uint256[] memory keys) internal {
+        _root(_calls(address(wallet), abi.encodeCall(WelsentWallet.setRecoveryKeys, (threshold, _keys(keys), address(0), address(0)))), owner);
+    }
+
+    /// 2 of 2 (two servers): both start a recovery — one, one twice, or one with a stranger do not; either one cancels,
+    /// a stranger and the root key do not.
+    function test_twoOfTwoStartsWithBothAndEitherCancels() public {
+        _setKeys(2, _pair(recoveryA, recoveryB));
+        assertEq(wallet.recoveryKeyCount(), 2);
+        for (uint256 i = 0; i < 2; i++) {
+            uint256 key = i == 0 ? recoveryA : recoveryB;
+            WelsentWallet.RecoveryRequest memory request = _request(keccak256(abi.encode("pair", i)));
+            WelsentWallet.Approval[] memory one = _approvals(request, _one(key));
+            vm.expectRevert(abi.encodeWithSelector(WelsentWallet.NotEnoughApprovals.selector, 1, 2));
+            wallet.initiateRecovery(request, one);
+            WelsentWallet.Approval[] memory withStranger = _approvals(request, _pair(key, recoveryC));
+            vm.expectRevert(abi.encodeWithSelector(WelsentWallet.NotEnoughApprovals.selector, 1, 2));
+            wallet.initiateRecovery(request, withStranger);
+            WelsentWallet.Approval[] memory twice = new WelsentWallet.Approval[](2);
+            (twice[0], twice[1]) = (one[0], one[0]);
+            vm.expectRevert();
+            wallet.initiateRecovery(request, twice);
+            wallet.initiateRecovery(request, _approvals(request, _pair(recoveryA, recoveryB)));
+
+            WelsentWallet.CancelRequest memory cancel = WelsentWallet.CancelRequest({requestId: request.requestId, validUntil: uint48(block.timestamp + 1 days)});
+            bytes32 challenge = wallet.cancelChallenge(cancel);
+            uint256[2] memory others = [recoveryC, owner];
+            for (uint256 j = 0; j < 2; j++) {
+                WelsentWallet.Approval[] memory other = _over(challenge, _one(others[j]));
+                vm.expectRevert(abi.encodeWithSelector(WelsentWallet.NotEnoughApprovals.selector, 0, 1));
+                wallet.cancelRecovery(cancel, other);
+            }
+            wallet.cancelRecovery(cancel, _over(challenge, _one(key)));
+            assertEq(wallet.pending().readyAt, 0);
+        }
+        WelsentWallet.RecoveryRequest memory last = _request(keccak256("pair-last"));
+        wallet.initiateRecovery(last, _approvals(last, _pair(recoveryA, recoveryB)));
+        vm.warp(block.timestamp + 24 hours);
+        wallet.executeRecovery();
+        (bytes32 nx, bytes32 ny) = _key(newOwner);
+        assertTrue(wallet.isRootKey(nx, ny));
+    }
+
+    /// A wallet that does not exist yet: its owner signs the two servers' keys for its future address; three years later
+    /// the wallet is created, the keys are set, and the two servers recover an owner who lost the Passkey.
+    function test_keysSignedBeforeTheWalletExistsRecoverIt() public {
+        (bytes32 x, bytes32 y) = _key(owner);
+        bytes32 salt = factory.saltOf(bytes32(uint256(1)), executor, linkedRegistry, treasury, x, y);
+        address future = vm.computeCreate2Address(salt, factory.initCodeHash(), address(factory));
+        assertEq(future.code.length, 0);
+        WelsentWallet.Call[] memory setKeys =
+            _calls(future, abi.encodeCall(WelsentWallet.setRecoveryKeys, (uint8(2), _keys(_pair(recoveryA, recoveryB)), address(0), address(0))));
+        WelsentWallet.Call[] memory plan = _calls(future, abi.encodeCall(WelsentWallet.schedule, (keccak256(abi.encode(setKeys)))));
+        uint48 validUntil = uint48(block.timestamp + 10 * 365 days);
+        WebAuthn.WebAuthnAuth memory saved = _webAuthn(
+            owner, keccak256(abi.encode(wallet.ROOT_TYPEHASH(), block.chainid, future, uint256(0), validUntil, keccak256(abi.encode(plan))))
+        );
+
+        vm.warp(block.timestamp + 3 * 365 days);
+        wallet = WelsentWallet(payable(factory.createWallet(bytes32(uint256(1)), executor, linkedRegistry, treasury, x, y)));
+        assertEq(address(wallet), future);
+        _executeRoot(plan, validUntil, new bytes32[](0), saved);
+        vm.warp(block.timestamp + 24 hours);
+        wallet.executeScheduled(setKeys);
+        WelsentWallet.RecoveryRequest memory request = _request(keccak256("future"));
+        wallet.initiateRecovery(request, _approvals(request, _pair(recoveryA, recoveryB)));
+        vm.warp(block.timestamp + 24 hours);
+        wallet.executeRecovery();
+        (bytes32 nx, bytes32 ny) = _key(newOwner);
+        assertTrue(wallet.isRootKey(nx, ny));
+        assertFalse(wallet.isRootKey(x, y));
+    }
+
+    /// The policies are fixed: no other threshold or number of keys.
+    function test_onlyTheFixedRecoveryPolicies() public {
+        uint256[] memory four = new uint256[](4);
+        (four[0], four[1], four[2], four[3]) = (recoveryA, recoveryB, recoveryC, employee);
+        uint256[][5] memory sets = [_pair(recoveryA, recoveryB), _one(recoveryA), four, new uint256[](0), four];
+        uint8[5] memory thresholds = [1, 2, 2, 2, 3];
+        for (uint256 i = 0; i < 5; i++) {
+            bytes32[2][] memory keys = _keys(sets[i]);
+            vm.prank(address(wallet));
+            vm.expectRevert(abi.encodeWithSelector(WelsentWallet.InvalidPolicy.selector, thresholds[i], keys.length));
+            wallet.setRecoveryKeys(thresholds[i], keys, address(0), address(0));
+        }
+    }
+
+    /// `resolve` sets 2 of 2, and under it takes both keys and the root key; the number of keys follows every change —
+    /// 2 of 3 after 2 of 2 needs two to cancel again.
+    function test_resolveWithTwoOfTwo() public {
+        _setKeys(1, _one(recoveryC));
+        bytes32[2][] memory keys = _keys(_pair(recoveryA, recoveryB));
+        WelsentWallet.ResolveRequest memory request = WelsentWallet.ResolveRequest({
+            requestId: keccak256("to-pair"), newX: 0, newY: 0, authenticatorIdHash: 0, threshold: 2, keysHash: keccak256(abi.encode(keys)),
+            validUntil: uint48(block.timestamp + 1 days)
+        });
+        bytes32 challenge = wallet.resolveChallenge(request);
+        wallet.resolve(request, keys, _over(challenge, _one(owner))[0], _over(challenge, _one(recoveryC)));
+        assertEq(wallet.recoveryKeyCount(), 2);
+
+        uint256[] memory three = new uint256[](3);
+        (three[0], three[1], three[2]) = (recoveryA, recoveryB, recoveryC);
+        keys = _keys(three);
+        (request.requestId, request.keysHash) = (keccak256("to-three"), keccak256(abi.encode(keys)));
+        challenge = wallet.resolveChallenge(request);
+        WelsentWallet.Approval memory ownerRoot = _over(challenge, _one(owner))[0];
+        WelsentWallet.Approval[] memory one = _over(challenge, _one(recoveryB));
+        vm.expectRevert(abi.encodeWithSelector(WelsentWallet.NotEnoughApprovals.selector, 1, 2));
+        wallet.resolve(request, keys, ownerRoot, one);
+        wallet.resolve(request, keys, ownerRoot, _over(challenge, _pair(recoveryA, recoveryB)));
+        assertEq(wallet.recoveryKeyCount(), 3);
+
+        WelsentWallet.RecoveryRequest memory start = _request(keccak256("three"));
+        wallet.initiateRecovery(start, _approvals(start, _pair(recoveryA, recoveryB)));
+        WelsentWallet.CancelRequest memory cancel = WelsentWallet.CancelRequest({requestId: start.requestId, validUntil: uint48(block.timestamp + 1 days)});
+        one = _over(wallet.cancelChallenge(cancel), _one(recoveryA));
+        vm.expectRevert(abi.encodeWithSelector(WelsentWallet.NotEnoughApprovals.selector, 1, 2));
+        wallet.cancelRecovery(cancel, one);
+    }
+
+    /// A wallet of an earlier implementation has no number of keys stored (0): its 2 of 3 still needs two to cancel.
+    /// Removed keys leave no number behind.
+    function test_keysSetByAnEarlierImplementationKeepTheirPolicy() public {
+        uint256[] memory three = new uint256[](3);
+        (three[0], three[1], three[2]) = (recoveryA, recoveryB, recoveryC);
+        _setKeys(2, three);
+        stdstore.target(address(wallet)).sig("recoveryKeyCount()").enable_packed_slots().checked_write(uint256(0));
+        assertEq(wallet.recoveryKeyCount(), 0);
+        assertEq(wallet.recoveryThreshold(), 2);
+        WelsentWallet.RecoveryRequest memory request = _request(keccak256("earlier"));
+        wallet.initiateRecovery(request, _approvals(request, _pair(recoveryA, recoveryB)));
+        WelsentWallet.CancelRequest memory cancel = WelsentWallet.CancelRequest({requestId: request.requestId, validUntil: uint48(block.timestamp + 1 days)});
+        bytes32 challenge = wallet.cancelChallenge(cancel);
+        WelsentWallet.Approval[] memory one = _over(challenge, _one(recoveryA));
+        vm.expectRevert(abi.encodeWithSelector(WelsentWallet.NotEnoughApprovals.selector, 1, 2));
+        wallet.cancelRecovery(cancel, one);
+        wallet.cancelRecovery(cancel, _over(challenge, _pair(recoveryB, recoveryC)));
+
+        _setKeys(2, _pair(recoveryA, recoveryB));
+        assertEq(wallet.recoveryKeyCount(), 2);
+        _root(_calls(address(wallet), abi.encodeCall(WelsentWallet.removeRecoveryKeys, ())), owner);
+        assertEq(wallet.recoveryKeyCount(), 0);
     }
 
     /// Starting a recovery voids the root key's plans and stops payouts at once.
@@ -1492,8 +1641,8 @@ contract WelsentWalletTest is Test {
 
     /// A move only to a newer version, never while a recovery is pending.
     function test_aMoveOnlyForwardAndNotDuringARecovery() public {
-        WelsentWallet same = new WelsentWalletVersion(_origins(), address(registry), _fees(), 14);
-        WelsentWallet newer = new WelsentWalletVersion(_origins(), address(registry), _fees(), 15);
+        WelsentWallet same = new WelsentWalletVersion(_origins(), address(registry), _fees(), 15);
+        WelsentWallet newer = new WelsentWalletVersion(_origins(), address(registry), _fees(), 16);
         registry.propose(address(same));
         registry.propose(address(newer));
         vm.warp(block.timestamp + 1 days);

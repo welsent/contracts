@@ -547,7 +547,7 @@ ok(`multi-network root operation added a signer: exit ${moveRun.exitCode}/${move
   blockchain.now! += 86400;
   ok('… and runs it 24 hours later', (await sendBody(payer, toSandbox(executeScheduledBody(upgrade)), false, toNano('0.2'), walletG)).exitCode === 0);
   ok(`the latest code at the same address: the treasury kept, the delay 24 hours (${(await get('rootDelay')).readNumber()})`,
-    (await get('version')).readNumber() === 14 && (await get('treasury')).readAddress().equals(treasury) && (await get('rootDelay')).readNumber() === 86400);
+    (await get('version')).readNumber() === 15 && (await get('treasury')).readAddress().equals(treasury) && (await get('rootDelay')).readNumber() === 86400);
   ok('… and the owner may now raise it at once', (await signedG([{ kind: 'SetRootDelay', delay: 2 * 86400 }])) === 0 && (await get('rootDelay')).readNumber() === 2 * 86400);
 }
 

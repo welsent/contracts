@@ -40,9 +40,9 @@ interface IWelsentRegistry {
 ///    return, …), signed by the root Passkey over `rootDigest`. For several networks at once the
 ///    Passkey signs the EIP-191 hash of a sorted-pair Merkle root whose leaves are each network's operation hash — the
 ///    multi-chain convention of the EVM root validator. Anyone may submit; the signature decides.
-///  - **Recovery** — recovery Passkeys (policy 1 of 1 or 2 of 3) start a timelock (`RECOVERY_DELAY`); afterwards anyone
+///  - **Recovery** — recovery Passkeys (policy 1 of 1, 2 of 3 or 2 of 2) start a timelock (`RECOVERY_DELAY`); afterwards anyone
 ///    may execute it: the new Passkey becomes the root key and the only mandate signer. Only the recovery keys stop it
-///    meanwhile (`cancelRecovery`), or the root key and the recovery keys together (`resolve`); the root key alone cannot.
+///    meanwhile (`cancelRecovery`; under 2 of 2 either one is enough), or the root key and the recovery keys together (`resolve`); the root key alone cannot.
 ///    The approvals sign the EVM `WelsentRecoveryModule` challenge of the scope the root key set with the keys — the owner's
 ///    EVM smart account and that module — so one approval per recovery Passkey covers the EVM account and this wallet.
 ///    Without a scope (no EVM account) the wallet itself is both "module" and "account".
@@ -119,7 +119,7 @@ contract WelsentWallet {
     bytes32 internal constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
     /// The code's version (a function, so a test can stand in for a newer one).
     function VERSION() public view virtual returns (uint256) {
-        return 14;
+        return 15;
     }
     /// The fee leg is at most amount / FEE_CAP_DIVISOR (5%) plus the token's allowance.
     uint256 public constant FEE_CAP_DIVISOR = 20;
@@ -272,6 +272,8 @@ contract WelsentWallet {
     bool public primaryRevoked;
     /// The wallet's executors registry (`WelsentExecutors`; zero — not adopted yet).
     address public executors;
+    /// How many recovery keys there are; zero — set by an earlier implementation (1 of 1 or 2 of 3, by the threshold).
+    uint8 public recoveryKeyCount;
 
     event Initialized(address executor, bytes32 rootX, bytes32 rootY);
     /// A wallet's creation in one event (its executor, treasury and root key).
@@ -746,7 +748,7 @@ contract WelsentWallet {
         emit SignerRemoved(signerId);
     }
 
-    /// Replaces the recovery keys (fixed policies: 1 of 1, 2 of 3) and the scope of their approvals (`scopeModule`,
+    /// Replaces the recovery keys (fixed policies: 1 of 1, 2 of 3, 2 of 2) and the scope of their approvals (`scopeModule`,
     /// `scopeAccount`: the owner's EVM WelsentRecoveryModule and smart account; both zero — this wallet). Never while a
     /// recovery is pending.
     function setRecoveryKeys(uint8 threshold, bytes32[2][] calldata keys, address scopeModule, address scopeAccount) external onlySelf {
@@ -759,7 +761,7 @@ contract WelsentWallet {
     /// No key may be the root key, a mandate signer or the root key a `resolve` installs (`newX`, `newY`): a recovery key
     /// that is also the root key would make one signature both sides of `resolve` (audit/INTERNAL_REVIEW.md R3-9).
     function _setRecoveryKeys(uint8 threshold, bytes32[2][] calldata keys, bytes32 newX, bytes32 newY) internal {
-        if (!((threshold == 1 && keys.length == 1) || (threshold == 2 && keys.length == 3))) revert InvalidPolicy(threshold, keys.length);
+        if (!((threshold == 1 && keys.length == 1) || (threshold == 2 && (keys.length == 2 || keys.length == 3)))) revert InvalidPolicy(threshold, keys.length);
         uint256 epoch = recoveryEpoch + 1;
         recoveryEpoch = epoch;
         bytes32[] memory keyIds = new bytes32[](keys.length);
@@ -773,6 +775,7 @@ contract WelsentWallet {
             keyIds[i] = keyId;
         }
         recoveryThreshold = threshold;
+        recoveryKeyCount = uint8(keys.length);
         emit RecoveryKeysSet(threshold, keyIds, recoveryScopeModule, recoveryScopeAccount);
     }
 
@@ -781,6 +784,7 @@ contract WelsentWallet {
         if (pendingRecovery.readyAt != 0) revert RecoveryPending();
         recoveryEpoch += 1;
         recoveryThreshold = 0;
+        recoveryKeyCount = 0;
         (recoveryScopeModule, recoveryScopeAccount) = (address(0), address(0));
         emit RecoveryKeysSet(0, new bytes32[](0), address(0), address(0));
     }
@@ -824,13 +828,14 @@ contract WelsentWallet {
         emit RecoveryInitiated(request.requestId, request.newX, request.newY, readyAt);
     }
 
-    /// The recovery keys, at the threshold (any of them), stop the pending recovery; payouts resume, the root key's
+    /// The recovery keys, at the threshold (any of them; under 2 of 2 — either one), stop the pending recovery; payouts resume, the root key's
     /// earlier plans stay void. Anyone may submit.
     function cancelRecovery(CancelRequest calldata request, Approval[] calldata approvals) external {
         uint8 threshold = recoveryThreshold;
         if (threshold == 0) revert NoRecoveryKeys();
         if (pendingRecovery.readyAt == 0 || pendingRecovery.requestId != request.requestId) revert NoPendingRecovery();
         if (block.timestamp > request.validUntil) revert RequestExpired(request.requestId);
+        if (recoveryKeyCount == 2) threshold = 1;
         _requireApprovals(cancelChallenge(request), approvals, threshold);
         _cancelPending();
     }

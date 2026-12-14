@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {WelsentMandateValidator} from "../src/WelsentMandateValidator.sol";
+import {WelsentMandateValidator, PackedUserOperation} from "../src/WelsentMandateValidator.sol";
 import {RecoveryExecution, WelsentRecoveryModule} from "../src/WelsentRecoveryModule.sol";
 import {WelsentRootValidator} from "../src/WelsentRootValidator.sol";
 import {IKernel, KernelFixture} from "./KernelFixture.sol";
@@ -228,6 +228,116 @@ contract RecoveryModuleTest is KernelFixture {
         assertEq(recovery.pending(account).readyAt, 0);
     }
 
+    /// 2 of 2 (two servers): both start a recovery — one, one twice, or one with a stranger do not.
+    function test_twoOfTwoStartsWithBothKeysOnly() public {
+        _install(2, _two(recoveryA, recoveryB));
+        WelsentRecoveryModule.RecoveryRequest memory request = _request(keccak256("both-start"), newOwnerKey);
+        for (uint256 i = 0; i < 2; i++) {
+            uint256 key = i == 0 ? recoveryA : recoveryB;
+            WelsentRecoveryModule.Approval[] memory one = _approvals(request, _one(key));
+            vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 1, 2));
+            recovery.initiate(account, request, one);
+            WelsentRecoveryModule.Approval[] memory withStranger = _approvals(request, _two(key, stranger));
+            vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 1, 2));
+            recovery.initiate(account, request, withStranger);
+            WelsentRecoveryModule.Approval[] memory withRoot = _approvals(request, _two(key, ownerKey));
+            vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 1, 2));
+            recovery.initiate(account, request, withRoot);
+            WelsentRecoveryModule.Approval[] memory twice = new WelsentRecoveryModule.Approval[](2);
+            (twice[0], twice[1]) = (one[0], one[0]);
+            bytes32 duplicate = recovery.keyIdOf(one[0].x, one[0].y);
+            vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.DuplicateKey.selector, duplicate));
+            recovery.initiate(account, request, twice);
+        }
+        recovery.initiate(account, request, _approvals(request, _two(recoveryA, recoveryB)));
+        vm.warp(block.timestamp + 24 hours);
+        recovery.execute(account);
+        _transfer(newOwnerKey, 1e6);
+        _transferRefused(ownerKey, 1e6);
+        // The keys stay: the next recovery takes both again.
+        assertEq(recovery.thresholdOf(account), 2);
+        assertEq(recovery.keysOf(account).length, 2);
+    }
+
+    /// 2 of 2: either key alone cancels; a stranger and the root key do not. The root key's plans stay void.
+    function test_twoOfTwoEitherKeyCancels() public {
+        _install(1, _one(recoveryC));
+        // One key twice is no pair.
+        bytes32 idA = recovery.keyIdOf(_keysOf(recoveryA)[0], _keysOf(recoveryA)[1]);
+        vm.prank(account);
+        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.DuplicateKey.selector, idA));
+        recovery.setRecoveryKeys(2, _keys(_two(recoveryA, recoveryA)));
+        _runRoot(
+            abi.encodeCall(IKernel.execute, (bytes32(0), abi.encodePacked(address(recovery), uint256(0), abi.encodeCall(WelsentRecoveryModule.setRecoveryKeys, (2, _keys(_two(recoveryA, recoveryB))))))),
+            ownerKey
+        );
+        for (uint256 i = 0; i < 2; i++) {
+            WelsentRecoveryModule.RecoveryRequest memory request = _request(keccak256(abi.encode("either-cancels", i)), newOwnerKey);
+            recovery.initiate(account, request, _approvals(request, _two(recoveryA, recoveryB)));
+            assertTrue(mandate.frozenOf(account));
+            WelsentRecoveryModule.CancelRequest memory cancel = _cancelRequest(request.requestId);
+            bytes32 challenge = recovery.cancelChallenge(account, cancel);
+            uint256[3] memory others = [stranger, ownerKey, recoveryC];
+            for (uint256 j = 0; j < 3; j++) {
+                WelsentRecoveryModule.Approval[] memory other = _approvalsOver(challenge, _one(others[j]));
+                vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 0, 1));
+                recovery.cancelRecovery(account, cancel, other);
+            }
+            vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 0, 1));
+            recovery.cancelRecovery(account, cancel, new WelsentRecoveryModule.Approval[](0));
+            recovery.cancelRecovery(account, cancel, _approvalsOver(challenge, _one(i == 0 ? recoveryA : recoveryB)));
+            assertEq(recovery.pending(account).readyAt, 0);
+            assertFalse(mandate.frozenOf(account));
+        }
+    }
+
+    /// The keys of two servers set by an operation the owner signed long before (one network — no expiry): run three
+    /// years later, then the two recover an owner who lost the Passkey.
+    function test_keysSignedLongAgoRecoverTheAccount() public {
+        bytes memory install = _self(
+            abi.encodeCall(
+                IKernel.installModule,
+                (2, address(recovery), abi.encodePacked(address(0), abi.encode(abi.encode(uint8(2), _keys(_two(recoveryA, recoveryB))), bytes(""))))
+            )
+        );
+        PackedUserOperation memory saved = _rootOp(_scheduleCall(install), ownerKey);
+        vm.warp(block.timestamp + 3 * 365 days);
+        _handle(saved);
+        vm.warp(block.timestamp + 24 hours);
+        _handle(_op(install));
+        WelsentRecoveryModule.RecoveryRequest memory request = _request(keccak256("long-ago"), newOwnerKey);
+        recovery.initiate(account, request, _approvals(request, _two(recoveryA, recoveryB)));
+        vm.warp(block.timestamp + 24 hours);
+        recovery.execute(account);
+        _transfer(newOwnerKey, 1e6);
+        _transferRefused(ownerKey, 1e6);
+    }
+
+    /// `resolve` under 2 of 2 takes both keys and the root key, and sets 2 of 2 from another policy.
+    function test_resolveWithTwoOfTwo() public {
+        _install(1, _one(recoveryC));
+        bytes32[2][] memory pair = _keys(_two(recoveryA, recoveryB));
+        WelsentRecoveryModule.ResolveRequest memory toPair = _resolveRequest(keccak256("to-pair"), 0, 2, pair);
+        bytes32 challenge = recovery.resolveChallenge(account, toPair);
+        recovery.resolve(account, toPair, pair, _approval(ownerKey, challenge), _approvalsOver(challenge, _one(recoveryC)));
+        assertEq(recovery.keysOf(account).length, 2);
+
+        bytes32[2][] memory own = _keys(_one(recoveryC));
+        WelsentRecoveryModule.ResolveRequest memory leave = _resolveRequest(keccak256("leave"), newOwnerKey, 1, own);
+        challenge = recovery.resolveChallenge(account, leave);
+        WelsentRecoveryModule.Approval memory rootApproval = _approval(ownerKey, challenge);
+        for (uint256 i = 0; i < 2; i++) {
+            WelsentRecoveryModule.Approval[] memory one = _approvalsOver(challenge, _one(i == 0 ? recoveryA : recoveryB));
+            vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.NotEnoughApprovals.selector, 1, 2));
+            recovery.resolve(account, leave, own, rootApproval, one);
+        }
+        recovery.resolve(account, leave, own, rootApproval, _approvalsOver(challenge, _two(recoveryA, recoveryB)));
+        _transfer(newOwnerKey, 1e6);
+        assertEq(recovery.thresholdOf(account), 1);
+        (bytes32 ax, bytes32 ay) = _key(recoveryA);
+        assertFalse(recovery.isRecoveryKey(account, ax, ay));
+    }
+
     /// A pending request is never replaced (two holders of one recovery key would restart each other's timelock forever).
     function test_aPendingRequestIsNeverReplaced() public {
         _install(1, _one(recoveryA));
@@ -427,10 +537,16 @@ contract RecoveryModuleTest is KernelFixture {
         recovery.setRecoveryKeys(1, _keys(_one(recoveryA)));
         vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.InvalidPolicy.selector, 1, 3));
         recovery.onInstall(abi.encode(uint8(1), _keys(_three(recoveryA, recoveryB, recoveryC))));
-        uint256[] memory two = new uint256[](2);
-        (two[0], two[1]) = (recoveryA, recoveryB);
-        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.InvalidPolicy.selector, 2, 2));
-        recovery.onInstall(abi.encode(uint8(2), _keys(two)));
+        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.InvalidPolicy.selector, 1, 2));
+        recovery.onInstall(abi.encode(uint8(1), _keys(_two(recoveryA, recoveryB))));
+        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.InvalidPolicy.selector, 2, 1));
+        recovery.onInstall(abi.encode(uint8(2), _keys(_one(recoveryA))));
+        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.InvalidPolicy.selector, 3, 3));
+        recovery.onInstall(abi.encode(uint8(3), _keys(_three(recoveryA, recoveryB, recoveryC))));
+        uint256[] memory four = new uint256[](4);
+        (four[0], four[1], four[2], four[3]) = (recoveryA, recoveryB, recoveryC, stranger);
+        vm.expectRevert(abi.encodeWithSelector(WelsentRecoveryModule.InvalidPolicy.selector, 2, 4));
+        recovery.onInstall(abi.encode(uint8(2), _keys(four)));
 
         // Without the module installed nothing can be initiated.
         WelsentRecoveryModule.RecoveryRequest memory request = _request(keccak256("request-9"), newOwnerKey);

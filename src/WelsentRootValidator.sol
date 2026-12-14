@@ -135,7 +135,7 @@ contract WelsentRootValidator {
     /// This version's number; a move goes only to a higher one (`_isUpgrade`). Raised with every new set of modules
     /// (`mandateValidator`, `recoveryModule`) so accounts on an earlier version may move here.
     function VERSION() public pure virtual returns (uint256) {
-        return 13;
+        return 14;
     }
 
     /// The owner chooses the delay (`setDelay`); an account that never did waits this long. Set at deployment

@@ -6,7 +6,7 @@
 //   npx tsx deploy/ton/build-wallet-code.ts
 import { writeFileSync } from 'node:fs';
 import { compile } from './compile.ts';
-const VERSION = 14;
+const VERSION = 15;
 const artifact = (name: string, value: object) =>
   writeFileSync(new URL(`../../artifacts/ton/${name}.json`, import.meta.url), `${JSON.stringify(value, null, 2)}\n`);
 

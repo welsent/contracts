@@ -214,6 +214,11 @@ abstract contract KernelFixture is Test {
         list[0] = a;
     }
 
+    function _two(uint256 a, uint256 b) internal pure returns (uint256[] memory list) {
+        list = new uint256[](2);
+        (list[0], list[1]) = (a, b);
+    }
+
     function _three(uint256 a, uint256 b, uint256 c) internal pure returns (uint256[] memory list) {
         list = new uint256[](3);
         (list[0], list[1], list[2]) = (a, b, c);

@@ -27,6 +27,7 @@ const DAY = 86400;
 const word = (value: bigint) => `0x${value.toString(16).padStart(64, '0')}` as Hex;
 
 const code = Cell.fromBase64((await compile('welsent_wallet.tolk')).codeBoc64);
+const v14Code = Cell.fromBase64((await compile('v14_welsent_wallet.tolk')).codeBoc64);
 const blockchain = await Blockchain.create();
 blockchain.now = Math.floor(Date.now() / 1000);
 const executor = await blockchain.treasury('executor');
@@ -47,13 +48,13 @@ function assert(privateKey: KeyObject, challenge: Hex, origin = 'https://sign.we
 }
 
 let index = 0x1100n;
-async function newWallet(owner: Key, recovery: Key[], threshold: 1 | 2) {
+async function newWallet(owner: Key, recovery: Key[], threshold: 1 | 2, startCode = code) {
   index += 1n;
   const walletSide = walletData({ index, chainId: CHAIN_ID, executor: toWallet.address(executor.address), root: owner.point, treasury: toWallet.address(treasury.address) });
-  const self = walletAddress(toWallet.cell(code), walletSide);
+  const self = walletAddress(toWallet.cell(startCode), walletSide);
   const data = toSandbox.cell(walletSide);
   const address = toSandbox.address(self);
-  await anyone.send({ to: address, value: toNano('5'), bounce: false, init: { code, data } });
+  await anyone.send({ to: address, value: toNano('5'), bounce: false, init: { code: startCode, data } });
   const get = async (method: string, args: Array<bigint> = []) => {
     const tuple = new TupleBuilder();
     for (const arg of args) tuple.writeNumber(arg);
@@ -148,6 +149,106 @@ const pay = async (wallet: Wallet, signer: Key) => {
   ok('one recovery key does not cancel (414)', (await cancelBy(wallet, req.requestId, [keys[2]!])) === 414);
   ok('two (not those that started it) cancel', (await cancelBy(wallet, req.requestId, [keys[1]!, keys[2]!])) === 0 && !(await pending(wallet)));
   ok('payouts resume', (await pay(wallet, owner)) === 0);
+}
+
+// 2 of 2 (two servers): both start a recovery — one, one twice or one with a stranger do not; either one cancels, a
+// stranger and the root key do not; `Resolve` takes both and the root key.
+{
+  const owner = passkey();
+  const [a, b, stranger] = [passkey(), passkey(), passkey()];
+  const wallet = await newWallet(owner, [a, b], 2);
+  for (const key of [a, b]) {
+    ok('one of the two does not start it (414)', (await start(wallet, [key])).exit === 414);
+    const twice = (await start(wallet, [key, key])).exit;
+    ok(`… nor the same one twice (${twice})`, twice !== 0 && !(await pending(wallet)));
+    ok('… nor with a stranger (414)', (await start(wallet, [key, stranger])).exit === 414);
+    ok('… nor with the root key (414)', (await start(wallet, [key, owner])).exit === 414);
+    const { req, exit } = await start(wallet, [b, a]);
+    ok('both start it', exit === 0 && await pending(wallet));
+    ok('a stranger does not cancel (414)', (await cancelBy(wallet, req.requestId, [stranger])) === 414);
+    ok('… nor the root key (414)', (await cancelBy(wallet, req.requestId, [owner])) === 414);
+    ok('… nor nobody (414)', (await cancelBy(wallet, req.requestId, [])) === 414);
+    ok('either of the two cancels', (await cancelBy(wallet, req.requestId, [key])) === 0 && !(await pending(wallet)));
+  }
+  ok('payouts resume', (await pay(wallet, owner)) === 0);
+
+  const decide = (requestId: string, next: Key[], threshold: 1 | 2, approvals: Key[]) => {
+    const request: TonResolveRequest = {
+      requestId: keccak256(toHex(requestId)), newX: word(0n), newY: word(0n), authenticatorIdHash: keccak256(toHex('none')),
+      threshold, keysHash: tonRecoveryKeysHash(next.map((key) => key.point)), validUntil: blockchain.now! + DAY,
+    };
+    const challenge = tonResolveChallenge(null, wallet.self, request);
+    const approval = (key: Key) => ({ key: key.point, webAuthn: assert(key.privateKey, challenge) });
+    return wallet.send(anyone, resolveBody(request, next.map((key) => key.point), approval(owner), approvals.map(approval))).then((sent) => sent.exit);
+  };
+  const own = passkey();
+  ok('the root key and one of the two do not resolve (414)', (await decide('pair-1', [own], 1, [a])) === 414 && (await decide('pair-1', [own], 1, [b])) === 414);
+  ok('… with both they do', (await decide('pair-1', [own], 1, [a, b])) === 0 && !(await wallet.get('isRecoveryKey', [a.point.x, a.point.y])).readBoolean());
+  const [c, d] = [passkey(), passkey()];
+  ok('a Resolve to 2 of 2', (await decide('pair-2', [c, d], 2, [own])) === 0);
+  ok('… both count', (await start(wallet, [c])).exit === 414 && (await start(wallet, [c, d])).exit === 0);
+  blockchain.now! += DAY;
+  ok('… and their recovery runs', (await wallet.send(anyone, executeRecoveryBody())).exit === 0);
+}
+
+// The policies are fixed (410).
+{
+  const keys = [passkey(), passkey(), passkey(), passkey()];
+  const owner = passkey();
+  const wallet = await newWallet(owner, [keys[0]!], 1);
+  const set = (threshold: number, count: number) => wallet.planned(owner, [{
+    kind: 'SetRecoveryKeys', threshold: threshold as 1 | 2, keys: keys.slice(0, count).map((key) => key.point), scopeModule: 0n, scopeAccount: 0n,
+  }]);
+  for (const [threshold, count] of [[1, 2], [1, 3], [2, 1], [2, 4], [2, 0], [3, 3], [0, 2]] as const) {
+    ok(`${threshold} of ${count} refused (410)`, (await set(threshold, count)) === 410);
+  }
+}
+
+// A move from v14 keeps the recovery keys and their rule: 2 of 3 still needs two to cancel; then 2 of 2 may be set.
+{
+  const owner = passkey();
+  const keys = [passkey(), passkey(), passkey()];
+  const wallet = await newWallet(owner, keys, 2, v14Code);
+  const setPair: TonRootAction[] = [{ kind: 'SetRecoveryKeys', threshold: 2, keys: [keys[0]!.point, keys[1]!.point], scopeModule: 0n, scopeAccount: 0n }];
+  ok('v14 refuses 2 of 2 (410)', (await wallet.planned(owner, setPair)) === 410);
+  ok('v14 → v15 by SetCode', (await wallet.get('version')).readNumber() === 14
+    && (await wallet.planned(owner, [{ kind: 'SetCode', code: toWallet.cell(code) }])) === 0 && (await wallet.get('version')).readNumber() === 15);
+  const { req, exit } = await start(wallet, [keys[0]!, keys[2]!]);
+  ok('the keys kept: two start', exit === 0);
+  ok('… one does not cancel (414), two do', (await cancelBy(wallet, req.requestId, [keys[1]!])) === 414 && (await cancelBy(wallet, req.requestId, [keys[1]!, keys[0]!])) === 0);
+  ok('then 2 of 2', (await wallet.planned(owner, setPair)) === 0);
+  const again = await start(wallet, [keys[0]!, keys[1]!]);
+  ok('… one cancels', again.exit === 0 && (await cancelBy(wallet, again.req.requestId, [keys[1]!])) === 0);
+}
+
+// A wallet that does not exist yet: its owner signs the two servers' keys for its future address; three years later the
+// signed message creates the wallet, and the two servers recover an owner who lost the Passkey.
+{
+  const owner = passkey();
+  const [a, b, next] = [passkey(), passkey(), passkey()];
+  const walletSide = walletData({ index: 0x3300n, chainId: CHAIN_ID, executor: toWallet.address(executor.address), root: owner.point, treasury: toWallet.address(treasury.address) });
+  const self = walletAddress(toWallet.cell(code), walletSide);
+  const address = toSandbox.address(self);
+  const keys: TonRootAction[] = [{ kind: 'SetRecoveryKeys', threshold: 2, keys: [a.point, b.point], scopeModule: 0n, scopeAccount: 0n }];
+  const plan: TonRootAction[] = [{ kind: 'Schedule', actionsHash: tonActionsHash(keys) }];
+  const validUntil = blockchain.now! + 10 * 365 * DAY;
+  const saved = executeRootBody({ actions: plan, validUntil, proof: [], webAuthn: assert(owner.privateKey, tonRootDigest(CHAIN_ID, self, 0n, validUntil, plan)) });
+  blockchain.now! += 3 * 365 * DAY;
+  const send = async (body: { toBoc(): Buffer }, init?: { code: Cell; data: Cell }) => {
+    const result = await anyone.send({ to: address, value: toNano('1'), bounce: false, body: toSandbox.cell(body), ...(init ? { init } : {}) });
+    const tx = result.transactions.find((candidate) => candidate.inMessage?.info.dest?.toString() === address.toString());
+    const description = tx?.description as { computePhase?: { type: string; exitCode?: number } } | undefined;
+    return description?.computePhase?.type === 'vm' ? description.computePhase.exitCode : -1;
+  };
+  ok('settings signed three years ago create the wallet', (await send(saved, { code, data: toSandbox.cell(walletSide) })) === 0);
+  blockchain.now! += DAY;
+  ok('… and set 2 of 2', (await send(executeScheduledBody(keys))) === 0);
+  const req = recoveryRequest(next.point);
+  const approvals = [a, b].map((key) => ({ key: key.point, webAuthn: assert(key.privateKey, tonRecoveryChallenge(null, self, req)) }));
+  ok('the two servers start the recovery', (await send(initiateRecoveryBody(req, approvals))) === 0);
+  blockchain.now! += DAY;
+  ok('… and the new Passkey is the root key', (await send(executeRecoveryBody())) === 0
+    && (await blockchain.provider(address).get('rootKey', [])).stack.readBigNumber() === next.point.x);
 }
 
 // The root key and the recovery keys together decide at once: a new root key and new recovery keys, the pending
