@@ -54,6 +54,18 @@
       "types": "./dist/ton-executors.d.ts",
       "import": "./dist/ton-executors.js"
     },
+    "./assertion": {
+      "types": "./dist/assertion.d.ts",
+      "import": "./dist/assertion.js"
+    },
+    "./merchant-escrow": {
+      "types": "./dist/merchant-escrow.d.ts",
+      "import": "./dist/merchant-escrow.js"
+    },
+    "./ton-merchant-escrow": {
+      "types": "./dist/ton-merchant-escrow.d.ts",
+      "import": "./dist/ton-merchant-escrow.js"
+    },
     "./solana-escrow": {
       "types": "./dist/solana-escrow.d.ts",
       "import": "./dist/solana-escrow.js"

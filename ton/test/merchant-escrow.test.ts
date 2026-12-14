@@ -2,13 +2,24 @@
 //   npx tsx ton/test/merchant-escrow.test.ts            (FUZZ_RUNS, FUZZ_STEPS, FUZZ_SEED, ORDER_RUNS, ORDER_STEPS, ORDER_SEED — the random parts)
 // The jetton is the official Tolk one; a second one refuses transfers to or from chosen owners until a given time, as an
 // issuer's block does. The network's id is mainnet's unless a test switches it.
+//
+// Addresses, actions, messages and digests are the ones of @welsent/signing; only what it refuses to build (a wrong version,
+// an action of another role, an unknown scheme) and the contracts' messages to each other are put together here.
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Address, beginCell, type Builder, Cell, type Message, contractAddress, Dictionary, toNano, TupleBuilder } from '@ton/core';
+import { Address, beginCell, Cell, type Message, contractAddress, Dictionary, toNano, TupleBuilder } from '@ton/core';
 import { Blockchain, type SandboxContract, type TreasuryContract } from '@ton/sandbox';
 import { runTolkCompiler } from '@ton/tolk-js';
-import { encodeAbiParameters, type Hex, keccak256, toHex } from 'viem';
+import type { P256Key } from '@welsent/signing/assertion';
+import { authorityHash, certificateDigest, EscrowTermsError, refundDigest, verifyRefundSignature, type RefundSignature } from '@welsent/signing/merchant-escrow';
+import type { MandateWebAuthn } from '@welsent/signing/mandate';
+import {
+  accountId, parseTonFinished, TON_MERCHANT_ESCROW_ERRORS, tonAdminListCell, tonCallBody, tonCallByAdminsBody, tonEscrowAdminActions, tonEscrowAdminDigest, tonEscrowData,
+  tonEscrowMessages, tonReceiverActionCell, tonReceiverAddress, tonTemplateHash, tonTermsCell, tonUpgradeCell,
+  type TonAdminList, type TonEscrowTerms, type TonQuorumSignature, type TonReceiverAction, type TonUpgrade,
+} from '@welsent/signing/ton-merchant-escrow';
+import { type Hex, toHex } from 'viem';
 
 const tonDir = fileURLToPath(new URL('..', import.meta.url));
 async function build(entry: string, change: (path: string, source: string) => string = (_, source) => source): Promise<Cell> {
@@ -34,7 +45,9 @@ const chain = await Blockchain.create();
 const START = 1_800_000_123;
 chain.now = START;
 const mainnetConfig = chain.config;
+let environment: 'MAINNET' | 'TESTNET' = 'MAINNET';
 function network(id: number) {
+  environment = id === -239 ? 'MAINNET' : 'TESTNET';
   if (id === -239) { chain.setConfig(mainnetConfig); return; }
   const config = Dictionary.loadDirect(Dictionary.Keys.Int(32), Dictionary.Values.Cell(), mainnetConfig);
   config.set(19, beginCell().storeInt(id, 32).endCell());
@@ -104,23 +117,16 @@ function passkey(): Key {
 }
 const sha256 = (data: Buffer) => createHash('sha256').update(data).digest();
 const WINDOW = 'https://sign.welsent.com';
-function assertionCell(key: Key, challenge: bigint, origin = WINDOW, flags = 0x05, crossOrigin: boolean | null = false): Cell {
-  const prefix = '{"type":"webauthn.get","challenge":"';
-  const text = JSON.stringify({ type: 'webauthn.get', challenge: Buffer.from(challenge.toString(16).padStart(64, '0'), 'hex').toString('base64url'), origin, ...(crossOrigin === null ? {} : { crossOrigin }) });
+const hex256 = (value: bigint) => toHex(value, { size: 32 });
+const publicKey = ({ x, y }: Key): P256Key => ({ x: hex256(x), y: hex256(y) });
+function assertion(key: Key, challenge: Hex, origin = WINDOW, flags = 0x05, crossOrigin: boolean | null = false): MandateWebAuthn {
+  const clientDataJSON = JSON.stringify({ type: 'webauthn.get', challenge: Buffer.from(challenge.slice(2), 'hex').toString('base64url'), origin, ...(crossOrigin === null ? {} : { crossOrigin }) });
   const authenticatorData = Buffer.concat([sha256(Buffer.from('welsent.com')), Buffer.from([flags, 0, 0, 0, 1])]);
-  let raw = sign('sha256', Buffer.concat([authenticatorData, sha256(Buffer.from(text))]), { key: key.privateKey, dsaEncoding: 'ieee-p1363' });
-  raw = Buffer.from(raw);
-  const rest = Buffer.from(text.slice(prefix.length + 43));
-  const restCell = beginCell().storeBuffer(rest.subarray(0, 127));
-  if (rest.length > 127) restCell.storeRef(beginCell().storeBuffer(rest.subarray(127)).endCell());
-  return beginCell().storeBuffer(raw).storeRef(beginCell().storeBuffer(authenticatorData).endCell()).storeRef(restCell.endCell()).endCell();
+  const signatureDer = sign('sha256', Buffer.concat([authenticatorData, sha256(Buffer.from(clientDataJSON))]), key.privateKey);
+  return { authenticatorData: toHex(authenticatorData), clientDataJSON, signatureDer: toHex(signatureDer) };
 }
-const cellHash = (cell: Cell) => BigInt(`0x${cell.hash().toString('hex')}`);
 const idOf = (address: Address) => BigInt(`0x${address.hash.toString('hex')}`);
-const keyCell = (key: Key) => beginCell().storeUint(key.x, 256).storeUint(key.y, 256).endCell();
-/** keccak256(abi.encode(uint8 scheme, bytes key)) — the same value as in the EVM escrow. */
-const keyHash = (key: Key) => BigInt(keccak256(encodeAbiParameters([{ type: 'uint8' }, { type: 'bytes' }],
-  [1, encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [key.x, key.y])])));
+const keyHash = (key: Key) => BigInt(authorityHash(publicKey(key)));
 
 // ---- Terms ----
 interface TermsInput {
@@ -130,91 +136,99 @@ interface TermsInput {
 const authority = passkey();
 const HOLD = 3 * DAY;
 let nextIndex = 1n;
-function terms(input: TermsInput = {}): { cell: Cell; template: Cell; input: Required<TermsInput> } {
+/** `typed` null — terms the package has no way to write. */
+function terms(input: TermsInput = {}): { cell: Cell; typed: TonEscrowTerms | null; input: Required<TermsInput> } {
   const full: Required<TermsInput> = {
     version: 1, mode: 0, minter: usdt, merchant, authority: keyHash(authority), treasury, welsentBps: 100, platform, platformBps: 1000,
     maxGas: 500_000n, hold: HOLD, ext: 0n, index: nextIndex++, refundTo: null, ...input,
   };
+  const typed: TonEscrowTerms = {
+    template: {
+      mode: full.mode as 0 | 1, minter: full.minter, merchant: full.merchant, authority: hex256(full.authority), treasury: full.treasury, welsentBps: full.welsentBps,
+      platform: full.platform, platformBps: full.platformBps, maxGasPerRelease: full.maxGas, holdPeriod: full.hold,
+    },
+    index: hex256(full.index), refundTo: full.refundTo,
+  };
+  if (full.version === 1 && full.ext === 0n) return { cell: tonTermsCell(typed), typed, input: full };
   const tail = beginCell().storeAddress(full.treasury).storeUint(full.welsentBps, 16).storeAddress(full.platform).storeUint(full.platformBps, 16)
     .storeCoins(full.maxGas).storeUint(full.hold, 32).storeUint(full.ext, 256).endCell();
   const template = beginCell().storeUint(full.version, 8).storeUint(full.mode, 8).storeAddress(full.minter).storeAddress(full.merchant)
     .storeUint(full.authority, 256).storeRef(tail).endCell();
-  return { cell: beginCell().storeRef(template).storeUint(full.index, 256).storeAddress(full.refundTo).endCell(), template, input: full };
+  return { cell: beginCell().storeRef(template).storeUint(full.index, 256).storeAddress(full.refundTo).endCell(), typed: null, input: full };
 }
 type Terms = ReturnType<typeof terms>;
 
 // ---- The escrow ----
 const CHAIN_ID = 239;
-const quorumCell = (keys: Key[], threshold: number) => {
-  const dict = Dictionary.empty(Dictionary.Keys.Uint(8), {
-    serialize: (key: Key, builder: Builder) => { builder.storeUint(key.x, 256).storeUint(key.y, 256); },
-    parse: () => { throw new Error('not needed'); },
-  });
-  keys.forEach((key, index) => dict.set(index, key));
-  return beginCell().storeUint(threshold, 8).storeRef(beginCell().storeDict(dict).endCell()).endCell();
-};
-function escrowData(keys: Key[], threshold: number, chainId = CHAIN_ID) {
-  const dict = Dictionary.empty(Dictionary.Keys.BigUint(256), Dictionary.Values.Bool());
-  for (const key of keys) dict.set(cellHash(keyCell(key)), true);
-  return beginCell().storeAddress(owner.address).storeAddress(operator.address)
-    .storeRef(beginCell().storeRef(startCode).storeRef(receiverCode).storeUint(1, 16).endCell())
-    .storeRef(beginCell().storeUint(chainId, 32).storeUint(0, 64).storeUint(threshold, 8).storeDict(dict).storeUint(0, 256).storeUint(0, 32).storeBit(false).endCell())
-    .storeRef(beginCell().storeAddress(null).storeUint(0, 32).storeUint(0, 256).storeUint(0, 32).storeUint(0, 64).endCell())
-    .endCell();
-}
+const adminList = (keys: Key[], threshold: number): TonAdminList => ({ keys: keys.map(publicKey), threshold });
 async function deployEscrow(keys: Key[], threshold: number, chainId = CHAIN_ID) {
-  const data = escrowData(keys, threshold, chainId);
+  const data = tonEscrowData({ owner: owner.address, operator: operator.address, startCode, receiverCode, chainId, admins: adminList(keys, threshold) });
   const address = contractAddress(0, { code: escrowCode, data });
   await owner.send({ to: address, value: toNano('1'), init: { code: escrowCode, data } });
   return address;
 }
 const admin = passkey();
 const escrow = await deployEscrow([admin], 1);
+// By hand: tests also need the addresses of terms the package refuses.
 const receiverInit = (from: Address, t: Terms) => ({ code: startCode, data: beginCell().storeAddress(from).storeBuffer(t.cell.hash()).storeUint(0, 16).storeBit(false).endCell() });
 const receiverOf = (t: Terms, from = escrow) => contractAddress(0, receiverInit(from, t));
 
 // ---- Actions ----
-const release = (seq: number, amount: bigint, fee = 0n, gas = 0n, close = false) =>
-  beginCell().storeUint(0x57e1e301, 32).storeUint(seq, 32).storeCoins(amount).storeCoins(fee).storeCoins(gas).storeBit(close).endCell();
-const refundPayer = (seq: number, amount: bigint, close = false) => beginCell().storeUint(0x57e1e302, 32).storeUint(seq, 32).storeCoins(amount).storeBit(close).endCell();
-const sendOther = (wallet: Address | null, amount: bigint, toPayer = false, seq = 0) => beginCell().storeUint(0x57e1e304, 32).storeUint(seq, 32).storeAddress(wallet).storeCoins(amount).storeBit(toPayer).endCell();
-const giveNotice = (amount: bigint) => beginCell().storeUint(0x57e1e305, 32).storeCoins(amount).endCell();
-const releaseNoticed = beginCell().storeUint(0x57e1e306, 32).endCell();
-const payOwed = (to: Address) => beginCell().storeUint(0x57e1e307, 32).storeAddress(to).endCell();
-const releaseCleared = (amount: bigint) => beginCell().storeUint(0x57e1e308, 32).storeCoins(amount).endCell();
-const prepareWallet = beginCell().storeUint(0x57e1e309, 32).endCell();
-const freeze = (amount: bigint) => beginCell().storeUint(0x57e1e30a, 32).storeCoins(amount).storeUint(1, 256).endCell();
-const releaseFrozen = (amount: bigint) => beginCell().storeUint(0x57e1e30b, 32).storeCoins(amount).storeUint(1, 256).endCell();
+const cellOf = (action: TonReceiverAction | Cell) => (action instanceof Cell ? action : tonReceiverActionCell(action));
+const REASON = hex256(1n);
+const release = (seq: number, amount: bigint, welsentFee = 0n, gasSurcharge = 0n, close = false): TonReceiverAction => ({ kind: 'Release', seq, amount, welsentFee, gasSurcharge, close });
+const refundPayer = (seq: number, amount: bigint, close = false): TonReceiverAction => ({ kind: 'RefundPayer', seq, amount, close });
+const sendOther = (jettonWallet: Address | null, amount: bigint, toPayer = false, seq = 0): TonReceiverAction => ({ kind: 'SendOther', seq, jettonWallet, amount, toPayer });
+const giveNotice = (amount: bigint): TonReceiverAction => ({ kind: 'GiveNotice', amount });
+const releaseNoticed: TonReceiverAction = { kind: 'ReleaseNoticed' };
+const payOwed = (recipient: Address): TonReceiverAction => ({ kind: 'PayOwed', recipient });
+const releaseCleared = (amount: bigint): TonReceiverAction => ({ kind: 'ReleaseCleared', amount });
+const prepareWallet: TonReceiverAction = { kind: 'PrepareWallet' };
+const freeze = (amount: bigint): TonReceiverAction => ({ kind: 'Freeze', amount, reasonHash: REASON });
+const releaseFrozen = (amount: bigint): TonReceiverAction => ({ kind: 'ReleaseFrozen', amount, reasonHash: REASON });
+const unfreeze = (amount: bigint): TonReceiverAction => ({ kind: 'Unfreeze', amount, reasonHash: REASON });
 
-const unfreeze = (amount: bigint) => beginCell().storeUint(0x57e1e30c, 32).storeCoins(amount).storeUint(1, 256).endCell();
-
-const words = (...values: bigint[]) => keccak256(encodeAbiParameters(values.map(() => ({ type: 'uint256' as const })), values));
-const typeHash = (name: string) => BigInt(keccak256(toHex(name)));
 interface RefundInput {
   to: Address; amount: bigint; refundId?: bigint; validUntil?: number; close?: boolean;
   signer?: Key; origin?: string; certificate?: { until?: number; issuer?: Key; origin?: string; templateHash?: bigint } | null; scheme?: number;
   signed?: { chainId?: bigint; escrow?: Address; receiver?: Address; token?: bigint; to?: Address; amount?: bigint }; flags?: number; crossOrigin?: boolean | null;
 }
 let nextRefundId = 1n;
-function refundSigned(t: Terms, input: RefundInput, from = escrow): Cell {
+/** What the package says of a refund signature, asked again when the contract answers. */
+const opinions = new Map<TonReceiverAction, () => boolean>();
+function refundSigned(t: Terms, input: RefundInput, from = escrow): TonReceiverAction | Cell {
   const validUntil = input.validUntil ?? chain.now! + HOUR;
-  const refundId = input.refundId ?? nextRefundId++;
+  const refundId = hex256(input.refundId ?? nextRefundId++);
+  const refund = {
+    chainId: environment === 'MAINNET' ? CHAIN_ID : 3, escrow: accountId(from), receiver: accountId(receiverOf(t, from)), token: accountId(t.input.minter), to: accountId(input.to),
+    amount: input.amount, refundId, validUntil,
+  };
   const s = input.signed ?? {};
-  const digest = BigInt(words(typeHash('Welsent.EscrowRefund.v1'), s.chainId ?? BigInt(CHAIN_ID), idOf(s.escrow ?? from), idOf(s.receiver ?? receiverOf(t, from)),
-    s.token ?? (t.input.minter ? idOf(t.input.minter) : 0n), idOf(s.to ?? input.to), s.amount ?? input.amount, refundId, BigInt(validUntil)));
+  const digest = refundDigest({
+    ...refund, chainId: Number(s.chainId ?? CHAIN_ID), escrow: accountId(s.escrow ?? from), receiver: accountId(s.receiver ?? receiverOf(t, from)),
+    token: s.token === undefined ? refund.token : hex256(s.token), to: accountId(s.to ?? input.to), amount: s.amount ?? input.amount,
+  });
   const signer = input.signer ?? authority;
-  const signature = (key: Key, challenge: bigint, origin: string) => beginCell().storeUint(input.scheme ?? 1, 8).storeRef(assertionCell(key, challenge, origin, input.flags ?? 5, input.crossOrigin === undefined ? false : input.crossOrigin))
-    .storeUint(key.x, 256).storeUint(key.y, 256).endCell();
-  let until = 0;
-  let issuer: Cell | null = null;
+  const signature: RefundSignature = { key: publicKey(signer), webAuthn: assertion(signer, digest, input.origin ?? WINDOW, input.flags, input.crossOrigin) };
+  const templateHash = tonTemplateHash(t.typed!.template);
   if (input.certificate) {
-    until = input.certificate.until ?? chain.now! + 100 * DAY;
-    const certificate = BigInt(words(typeHash('Welsent.EscrowDelegate.v1'), BigInt(CHAIN_ID), idOf(from), input.certificate.templateHash ?? cellHash(t.template), keyHash(signer), BigInt(until)));
-    issuer = signature(input.certificate.issuer ?? authority, certificate, input.certificate.origin ?? WINDOW);
+    const { until = chain.now! + 100 * DAY, issuer = authority, origin = WINDOW, templateHash: signedTemplate } = input.certificate;
+    const certificate = certificateDigest({
+      chainId: CHAIN_ID, escrow: accountId(from), templateHash: signedTemplate === undefined ? templateHash : hex256(signedTemplate), delegate: publicKey(signer), validUntil: until,
+    });
+    signature.certificate = { validUntil: until, authority: publicKey(issuer), webAuthn: assertion(issuer, certificate, origin) };
   }
-  const proof = beginCell().storeRef(signature(signer, digest, input.origin ?? WINDOW)).storeUint(until, 32).storeMaybeRef(issuer).endCell();
-  return beginCell().storeUint(0x57e1e303, 32).storeAddress(input.to).storeCoins(input.amount).storeUint(refundId, 256).storeUint(validUntil, 32)
-    .storeBit(input.close ?? false).storeRef(proof).endCell();
+  const action: TonReceiverAction = { kind: 'RefundSigned', to: input.to, amount: input.amount, refundId, validUntil, signature, close: input.close ?? false };
+  if (input.scheme === undefined) {
+    const origins = environment === 'MAINNET' ? [WINDOW] : ['https://sign.welsent.dev', 'http://localhost:5190'];
+    opinions.set(action, () => verifyRefundSignature({ refund, templateHash, authority: hex256(t.input.authority), signature, origins, now: chain.now! }));
+    return action;
+  }
+  const cell = tonReceiverActionCell(action);
+  const [proof] = cell.refs; const [key] = proof!.refs;
+  const otherKey = beginCell().storeUint(input.scheme, 8).storeSlice(key!.beginParse().skip(8)).endCell();
+  const otherProof = beginCell().storeRef(otherKey).storeUint(0, 32).storeMaybeRef(null).endCell();
+  return beginCell().storeBits(cell.bits).storeRef(otherProof).endCell();
 }
 
 // ---- Calls ----
@@ -230,8 +244,8 @@ function exitAt(result: Result, address: Address, last = true): number {
 function outcome(result: Result, receiver: Address, at = escrow): string {
   for (const tx of result.transactions) {
     for (const message of tx.outMessages.values()) {
-      const body = message.body.beginParse();
-      if (tx.inMessage?.info.dest?.toString() === receiver.toString() && body.remainingBits >= 80 && body.loadUint(32) === 0x57e1e203) return String(body.skip(64).loadUint(16));
+      const finished = tx.inMessage?.info.dest?.toString() === receiver.toString() ? parseTonFinished(message.body) : null;
+      if (finished) return String(finished.code);
     }
   }
   const atEscrow = exitAt(result, at);
@@ -249,38 +263,55 @@ async function coded(t: Terms, at: Address) {
   return state.state.code?.hash().toString('hex') !== startCode.hash().toString('hex');
 }
 interface CallOptions { value?: bigint; withCode?: boolean; at?: Address }
-async function send(from: SandboxContract<TreasuryContract>, op: number, t: Terms, action: Cell, options: CallOptions = {}) {
-  const at = options.at ?? escrow;
-  const withCode = options.withCode ?? !(await coded(t, at));
-  return from.send({ to: at, value: options.value ?? VALUE, body: beginCell().storeUint(op, 32).storeUint(9, 64).storeBit(withCode).storeRef(t.cell).storeRef(action).endCell() });
+const OPERATOR = 0x57e1e101; const ANYONE = 0x57e1e102;
+/** By the package when it sends the action by this role, else by hand. */
+function callBody(op: number, t: Terms, action: TonReceiverAction | Cell, withCode: boolean): Cell {
+  if (t.typed && !(action instanceof Cell) && !['Freeze', 'ReleaseFrozen', 'Unfreeze'].includes(action.kind)) {
+    const body = tonCallBody({ terms: t.typed, action, withCode, queryId: 9n });
+    if (body.beginParse().loadUint(32) === op) return body;
+  }
+  return beginCell().storeUint(op, 32).storeUint(9, 64).storeBit(withCode).storeRef(t.cell).storeRef(cellOf(action)).endCell();
 }
-const byOperator = async (t: Terms, action: Cell, options: CallOptions = {}) => outcome(await send(operator, 0x57e1e101, t, action, options), receiverOf(t, options.at ?? escrow), options.at);
-const byAnyone = async (t: Terms, action: Cell, options: CallOptions = {}) => outcome(await send(stranger, 0x57e1e102, t, action, options), receiverOf(t, options.at ?? escrow), options.at);
+async function send(from: SandboxContract<TreasuryContract>, op: number, t: Terms, action: TonReceiverAction | Cell, options: CallOptions = {}) {
+  const at = options.at ?? escrow;
+  return from.send({ to: at, value: options.value ?? VALUE, body: callBody(op, t, action, options.withCode ?? !(await coded(t, at))) });
+}
+/** The package and the contract on the same refund signatures; each disagreement by its answer. */
+const refunds = { accepted: 0, refused: 0, disagreed: [] as string[] };
+const SIGNATURE_REFUSED = ['receiver 523', 'receiver 612', 'receiver 613', 'receiver 616', 'receiver 617', 'receiver 618'];
+async function byOperator(t: Terms, action: TonReceiverAction | Cell, options: CallOptions = {}) {
+  const opinion = action instanceof Cell ? undefined : opinions.get(action)?.();
+  const result = outcome(await send(operator, OPERATOR, t, action, options), receiverOf(t, options.at ?? escrow), options.at);
+  if (opinion === false) { refunds.refused += 1; if (!SIGNATURE_REFUSED.includes(result)) refunds.disagreed.push(`refused, the contract: ${result}`); }
+  if (opinion === true) { refunds.accepted += 1; if (SIGNATURE_REFUSED.includes(result)) refunds.disagreed.push(`accepted, the contract: ${result}`); }
+  return result;
+}
+const byAnyone = async (t: Terms, action: TonReceiverAction | Cell, options: CallOptions = {}) => outcome(await send(stranger, ANYONE, t, action, options), receiverOf(t, options.at ?? escrow), options.at);
 
 async function adminState(at = escrow) {
   const stack = (await chain.provider(at).get('adminState', [])).stack;
   return { chainId: stack.readNumber(), nonce: stack.readBigNumber(), threshold: stack.readNumber(), pendingHash: stack.readBigNumber(), pendingReadyAt: stack.readNumber() };
 }
 interface SignOptions { at?: Address; nonce?: bigint; validUntil?: number; domain?: number; chainId?: number; signedFor?: Address }
-async function signatures(keys: Key[], action: bigint, options: SignOptions = {}): Promise<Cell> {
+async function signatures(keys: Key[], action: Hex, options: SignOptions = {}): Promise<TonQuorumSignature[]> {
   const at = options.at ?? escrow;
   const validUntil = options.validUntil ?? chain.now! + HOUR;
   const nonce = options.nonce ?? (await adminState(at)).nonce;
-  const digest = cellHash(beginCell().storeUint(options.domain ?? 0x57e1ad21, 32).storeUint(options.chainId ?? CHAIN_ID, 32).storeAddress(options.signedFor ?? at)
-    .storeUint(nonce, 64).storeUint(validUntil, 32).storeUint(action, 256).endCell());
-  let next: Cell | null = null;
-  for (const key of [...keys].reverse()) {
-    const one = beginCell().storeUint(key.x, 256).storeUint(key.y, 256).storeUint(validUntil, 32).storeRef(assertionCell(key, digest, 'https://admin.welsent.test')).endCell();
-    next = beginCell().storeRef(one).storeMaybeRef(next).endCell();
-  }
-  return next!;
+  const input = { chainId: options.chainId ?? CHAIN_ID, escrow: options.signedFor ?? at, nonce, validUntil, action };
+  const digest = options.domain === undefined ? tonEscrowAdminDigest(input) : toHex(beginCell().storeUint(options.domain, 32).storeUint(input.chainId, 32)
+    .storeAddress(input.escrow).storeUint(nonce, 64).storeUint(validUntil, 32).storeUint(BigInt(action), 256).endCell().hash());
+  return keys.map((key) => ({ key: publicKey(key), validUntil, webAuthn: assertion(key, digest, 'https://admin.welsent.test') }));
 }
-const receiverAction = (t: Terms, action: Cell) => cellHash(beginCell().storeUint(0x57e1ad22, 32).storeBuffer(t.cell.hash()).storeRef(action).endCell());
-async function byAdmins(t: Terms, action: Cell, keys = [admin], options: SignOptions & { signed?: Cell; value?: bigint } = {}) {
+async function adminsBody(t: Terms, action: TonReceiverAction, keys: Key[], options: SignOptions & { signed?: TonReceiverAction } = {}): Promise<Cell> {
+  const signed = await signatures(keys, tonEscrowAdminActions.receiver(t.typed!, options.signed ?? action), options);
+  if (['Freeze', 'ReleaseFrozen', 'Unfreeze'].includes(action.kind)) return tonCallByAdminsBody({ terms: t.typed!, action, signatures: signed, queryId: 9n });
+  // Another role's action: the envelope of a freeze around it.
+  const envelope = tonCallByAdminsBody({ terms: t.typed!, action: freeze(1n), signatures: signed, queryId: 9n });
+  return beginCell().storeBits(envelope.bits).storeRef(envelope.refs[0]!).storeRef(cellOf(action)).storeRef(envelope.refs[2]!).endCell();
+}
+async function byAdmins(t: Terms, action: TonReceiverAction, keys = [admin], options: SignOptions & { signed?: TonReceiverAction; value?: bigint } = {}) {
   const at = options.at ?? escrow;
-  const signed = await signatures(keys, receiverAction(t, options.signed ?? action), options);
-  const body = beginCell().storeUint(0x57e1e103, 32).storeUint(9, 64).storeRef(t.cell).storeRef(action).storeRef(signed).endCell();
-  return outcome(await stranger.send({ to: at, value: options.value ?? VALUE, body }), receiverOf(t, at), at);
+  return outcome(await stranger.send({ to: at, value: options.value ?? VALUE, body: await adminsBody(t, action, keys, options) }), receiverOf(t, at), at);
 }
 
 // ---- Reading ----
@@ -294,9 +325,20 @@ async function owedTo(t: Terms, to: Address) {
 }
 const tonHeld = async (t: Terms) => (await chain.provider(receiverOf(t)).get('tonHeld', [])).stack.readBigNumber();
 const tonOf = async (address: Address) => (await chain.getContract(address)).balance;
+const TERMS_PROBLEMS = { INVALID_TERMS: 602, INVALID_SHARES: 603, INVALID_HOLD: 604, INVALID_REFUND_ADDRESS: 605 };
+/** The contract's answer; the package's must be the same, an address or a refusal. */
+const addresses = { asked: 0, disagreed: [] as string[] };
 async function getterAddress(t: Terms, at = escrow): Promise<string> {
   const args = new TupleBuilder(); args.writeCell(t.cell);
-  try { return (await chain.provider(at).get('receiverAddress', args.build())).stack.readAddress().toString(); } catch (error) { return `throws ${/(\d{3})/.exec(String((error as { exitCode?: number }).exitCode ?? error))?.[1]}`; }
+  let answer: string;
+  try { answer = (await chain.provider(at).get('receiverAddress', args.build())).stack.readAddress().toString(); } catch (error) { answer = `throws ${/(\d{3})/.exec(String((error as { exitCode?: number }).exitCode ?? error))?.[1]}`; }
+  if (t.typed) {
+    let ours: string;
+    try { ours = tonReceiverAddress({ environment, escrow: at, startCode }, t.typed).toString(); } catch (error) { ours = error instanceof EscrowTermsError ? `throws ${TERMS_PROBLEMS[error.problem]}` : String(error); }
+    addresses.asked += 1;
+    if (ours !== answer) addresses.disagreed.push(`${ours}, the contract: ${answer}`);
+  }
+  return answer;
 }
 /** What the recipients got since the last call. */
 const tracked = { merchant, treasury, platform, buyer, payer: payer.address };
@@ -320,6 +362,13 @@ async function funded(input: TermsInput, amount: bigint) {
 }
 const M = 1_000_000n;
 
+section('the package\'s names of the errors');
+{
+  const sources = ['merchant-escrow-types.tolk', 'admins.tolk', 'quorum-admins.tolk'].map((file) => readFileSync(`${tonDir}${file}`, 'utf8')).join('\n');
+  const codes = [...sources.matchAll(/^const (?:ERR|REFUSED)_\w+ = (\d+)/gm)].map((match) => Number(match[1])).sort();
+  eq('every code of the contracts has one', Object.keys(TON_MERCHANT_ESCROW_ERRORS).map(Number).sort().join(), codes.join());
+}
+
 // ======================================================================================================================
 section('address and terms');
 {
@@ -329,9 +378,9 @@ section('address and terms');
     { mode: 1 }, { minter: other }, { minter: null }, { merchant: buyer }, { authority: 1n }, { treasury: buyer }, { welsentBps: 99 }, { platform: buyer },
     { platformBps: 999 }, { platform: null, platformBps: 0 }, { maxGas: 1n }, { hold: HOLD + 1 }, { index: 6n }, { mode: 1, refundTo: buyer }, { mode: 1, refundTo: payer.address },
   ];
-  const addresses = await Promise.all(changes.map((change) => getterAddress(terms({ index: 5n, ...change }))));
-  eq('every field changes it', new Set([receiverOf(base).toString(), ...addresses]).size, changes.length + 1);
-  ok('and the getter agrees each time', changes.every((change, index) => addresses[index] === receiverOf(terms({ index: 5n, ...change })).toString()));
+  const changed = await Promise.all(changes.map((change) => getterAddress(terms({ index: 5n, ...change }))));
+  eq('every field changes it', new Set([receiverOf(base).toString(), ...changed]).size, changes.length + 1);
+  ok('and the getter agrees each time', changes.every((change, index) => changed[index] === receiverOf(terms({ index: 5n, ...change })).toString()));
 
   const masterchain = new Address(-1, merchant.hash);
   const refused: [string, TermsInput, number][] = [
@@ -359,6 +408,8 @@ section('address and terms');
   eq('the testnet takes a hold of 5 minutes', await getterAddress(terms({ hold: 300, index: 5n })), receiverOf(terms({ hold: 300, index: 5n })).toString());
   eq('but not shorter', await getterAddress(terms({ hold: 299 })), 'throws 604');
   network(-239);
+  ok(`the package gives the same address or refusal every time (${addresses.asked})`, addresses.asked > 40 && addresses.disagreed.length === 0);
+  for (const line of addresses.disagreed) console.log(`   ${line}`);
 }
 
 // ======================================================================================================================
@@ -392,7 +443,7 @@ section('release');
   eq('the operator does not freeze', await byOperator(t, freeze(M)), 'receiver 606');
   eq('the operator does not release frozen money', await byOperator(t, releaseFrozen(M)), 'receiver 606');
   eq('admins do not release', await byAdmins(t, release(3, M)), 'receiver 606');
-  const call = beginCell().storeUint(0x57e1e201, 32).storeUint(0, 64).storeUint(1, 16).storeUint(1, 8).storeUint(CHAIN_ID, 32).storeAddress(stranger.address).storeRef(t.cell).storeRef(release(3, M)).endCell();
+  const call = beginCell().storeUint(0x57e1e201, 32).storeUint(0, 64).storeUint(1, 16).storeUint(1, 8).storeUint(CHAIN_ID, 32).storeAddress(stranger.address).storeRef(t.cell).storeRef(cellOf(release(3, M))).endCell();
   eq('the receiver obeys only the escrow', exitAt(await operator.send({ to: receiverOf(t), value: VALUE, body: call }), receiverOf(t)), 600);
   const upgrade = beginCell().storeUint(0x57e1e202, 32).storeUint(0, 64).storeUint(9, 16).storeAddress(stranger.address).storeRef(startCode).endCell();
   eq('also for its code', exitAt(await operator.send({ to: receiverOf(t), value: VALUE, body: upgrade }), receiverOf(t)), 600);
@@ -411,7 +462,7 @@ section('release');
   await mint(usdt, receiverOf(low), M);
   eq('too little for a next one', await byOperator(low, release(1, M), { value: toNano('0.3') }), 'receiver 608');
   // The smallest value a release accepts pays every part, also when each recipient's jetton wallet is created by it.
-  const smallest = async (t: T, seq: number, next: () => Promise<unknown>) => {
+  const smallest = async (t: Terms, seq: number, next: () => Promise<unknown>) => {
     for (let value = toNano('0.3'); ; value += toNano('0.005')) {
       const code = await byOperator(t, release(seq, 10n * M, 100_000n), { value });
       if (code !== 'receiver 608') { await next(); return `${code} at ${Number(value) / 1e9}`; }
@@ -550,6 +601,8 @@ section('refunds');
   await paid('three refunds', 'buyer 3000000');
   const nobody = await funded({ authority: 0n }, M);
   eq('an authority of nobody refuses everything', await byOperator(nobody, refundSigned(nobody, { to: buyer, amount: M })), 'receiver 612');
+  ok(`the package accepts and refuses the same signatures (${refunds.accepted} and ${refunds.refused})`, refunds.accepted > 8 && refunds.refused > 15 && refunds.disagreed.length === 0);
+  for (const line of refunds.disagreed) console.log(`   ${line}`);
 
   // Used signatures are forgotten only after they expire.
   const short = refundSigned(t, { to: buyer, amount: M, validUntil: chain.now! + 100 });
@@ -631,8 +684,8 @@ async function run(one: Flight, until?: (tx: Transaction) => boolean): Promise<R
 // ======================================================================================================================
 section('proofs in flight');
 {
-  const steps = async (from: SandboxContract<TreasuryContract>, op: number, t: Terms, action: Cell) =>
-    flight(from.address, escrow, beginCell().storeUint(op, 32).storeUint(9, 64).storeBit(!(await coded(t, escrow))).storeRef(t.cell).storeRef(action).endCell());
+  const steps = async (from: SandboxContract<TreasuryContract>, op: number, t: Terms, action: TonReceiverAction | Cell) =>
+    flight(from.address, escrow, callBody(op, t, action, !(await coded(t, escrow))));
   const prepared = async (amount: bigint) => { const t = await funded({}, amount); await byAnyone(t, prepareWallet); return t; };
   /** The transaction in which the receiver sent its proof. */
   const proofSent = (t: Terms) => (tx: Transaction) => tx.inMessage?.info.dest?.toString() === receiverOf(t).toString()
@@ -649,8 +702,7 @@ section('proofs in flight');
 
   first = await steps(operator, 0x57e1e101, t, release(1, 40n * M));
   await run(first, proofSent(t));
-  const signed = await signatures([admin], receiverAction(t, freeze(10n * M)));
-  const freezing = flight(stranger.address, escrow, beginCell().storeUint(0x57e1e103, 32).storeUint(9, 64).storeRef(t.cell).storeRef(freeze(10n * M)).storeRef(signed).endCell());
+  const freezing = flight(stranger.address, escrow, await adminsBody(t, freeze(10n * M), [admin]));
   eq('a freeze meanwhile works at once', outcome(await run(freezing), receiverOf(t)), '0');
   eq('and stops the payment', outcome(await run(first), receiverOf(t)), '632');
   await paid('nothing left', '');
@@ -690,7 +742,7 @@ section('forged messages');
   const own = await walletOf(usdt, to);
   const forge = (from: Address, body: Cell) => chain.sendMessage({ info: { type: 'internal', ihrDisabled: true, bounce: true, bounced: false, src: from, dest: to, value: { coins: toNano('0.2') }, ihrFee: 0n, forwardFee: 0n, createdLt: 0n, createdAt: 0 }, body });
   // Leaves a release waiting: only the escrow's call and the receiver's transaction run.
-  const call = beginCell().storeUint(0x57e1e201, 32).storeUint(9, 64).storeUint(1, 16).storeUint(1, 8).storeUint(CHAIN_ID, 32).storeAddress(operator.address).storeRef(t.cell).storeRef(release(0, 10n * M)).endCell();
+  const call = beginCell().storeUint(0x57e1e201, 32).storeUint(9, 64).storeUint(1, 16).storeUint(1, 8).storeUint(CHAIN_ID, 32).storeAddress(operator.address).storeRef(t.cell).storeRef(cellOf(release(0, 10n * M))).endCell();
   const waiting = flight(escrow, to, call);
   await run(waiting, () => true);
   ok('a release waits', (await state(t)).waits);
@@ -710,8 +762,8 @@ section('forged messages');
 
   const fresh = await funded({}, 10n * M);
   const at = receiverOf(fresh);
-  await stranger.send({ to: escrow, value: VALUE, body: beginCell().storeUint(0x57e1e104, 32).storeUint(0, 64).storeBuffer(fresh.cell.hash()).endCell() });
-  const start = beginCell().storeUint(0x57e1e201, 32).storeUint(9, 64).storeUint(1, 16).storeUint(1, 8).storeUint(CHAIN_ID, 32).storeAddress(operator.address).storeRef(fresh.cell).storeRef(release(0, 10n * M)).endCell();
+  await stranger.send({ to: escrow, value: VALUE, body: tonEscrowMessages.upgradeReceiver(fresh.typed!) });
+  const start = beginCell().storeUint(0x57e1e201, 32).storeUint(9, 64).storeUint(1, 16).storeUint(1, 8).storeUint(CHAIN_ID, 32).storeAddress(operator.address).storeRef(fresh.cell).storeRef(cellOf(release(0, 10n * M))).endCell();
   const lookup = flight(escrow, at, start);
   await run(lookup, () => true);
   await stranger.send({ to: at, value: toNano('0.2'), body: answer((1n << 3n) | 5n, await walletOf(other, at)) });
@@ -898,15 +950,14 @@ section('close');
 
 // ======================================================================================================================
 section('admins, operator, owner');
-const message = (op: number) => beginCell().storeUint(op, 32).storeUint(0, 64);
 const atEscrow = async (from: SandboxContract<TreasuryContract>, body: Cell, at = escrow) => exitAt(await from.send({ to: at, value: toNano('0.5'), body }), at, false);
-const adminsAction = (tag: number, hash: bigint) => cellHash(beginCell().storeUint(tag, 32).storeUint(hash, 256).endCell());
-const propose = async (list: Cell, keys: Key[] | null, options: SignOptions = {}) => message(0x57e1e107).storeRef(list).storeMaybeRef(keys ? await signatures(keys, adminsAction(0x57e1ad03, cellHash(list)), options) : null).endCell();
-const apply = (list: Cell) => message(0x57e1e108).storeRef(list).endCell();
-const cancel = async (keys: Key[] | null, options: SignOptions = {}) => message(0x57e1e109)
-  .storeMaybeRef(keys ? await signatures(keys, adminsAction(0x57e1ad04, (await adminState(options.at)).pendingHash), options) : null).endCell();
-const setOperator = async (to: Address | null, keys: Key[], options: SignOptions = {}) => message(0x57e1e105).storeAddress(to)
-  .storeRef(await signatures(keys, cellHash(beginCell().storeUint(0x57e1ad23, 32).storeAddress(to).endCell()), options)).endCell();
+const propose = async (list: TonAdminList, keys: Key[] | null, options: SignOptions = {}) =>
+  tonEscrowMessages.proposeAdmins(list, keys && await signatures(keys, tonEscrowAdminActions.proposeAdmins(list), options));
+const apply = (list: TonAdminList) => tonEscrowMessages.applyAdmins(list);
+const cancel = async (keys: Key[] | null, options: SignOptions = {}) =>
+  tonEscrowMessages.cancelAdmins(keys && await signatures(keys, tonEscrowAdminActions.cancelAdmins(hex256((await adminState(options.at)).pendingHash)), options));
+const setOperator = async (to: Address | null, keys: Key[], options: SignOptions = {}) =>
+  tonEscrowMessages.setOperator(to, await signatures(keys, tonEscrowAdminActions.setOperator(to), options));
 const operatorNow = async (at = escrow) => (await chain.provider(at).get('escrowOperator', [])).stack.readAddressOpt()?.toString() ?? null;
 const [a, b, c] = [passkey(), passkey(), passkey()];
 const shared = await deployEscrow([a, b, c], 2);
@@ -923,8 +974,7 @@ const shared = await deployEscrow([a, b, c], 2);
   eq('refused: for an executors registry', await byAdmins(t, freeze(M), [admin], { domain: 0x57e1ad11 }), 'escrow 523');
   eq('refused: two signatures where one is asked', await byAdmins(t, freeze(M), [admin, admin]), 'escrow 529');
   eq('refused: too little TON for the receiver', await byAdmins(t, freeze(M), [admin], { value: toNano('0.2') }), 'escrow 608');
-  const signed = await signatures([admin], receiverAction(t, freeze(M)));
-  const body = message(0x57e1e103).storeRef(t.cell).storeRef(freeze(M)).storeRef(signed).endCell();
+  const body = await adminsBody(t, freeze(M), [admin]);
   eq('the smallest accepted value is enough for a first call', outcome(await stranger.send({ to: escrow, value: toNano('0.25'), body }), receiverOf(t)), '0');
   eq('the same signature again', await atEscrow(stranger, body), 523);
   eq('once', (await state(t)).frozen, M);
@@ -939,22 +989,22 @@ const shared = await deployEscrow([a, b, c], 2);
 
   eq('the operator is renamed at once', await atEscrow(stranger, await setOperator(stranger.address, [admin])), 0);
   eq('the new one', await operatorNow(), stranger.address.toString());
-  eq('a stranger does not stop the operator', await atEscrow(payer, message(0x57e1e106).endCell()), 642);
-  eq('the operator stops itself', await atEscrow(stranger, message(0x57e1e106).endCell()), 0);
+  eq('a stranger does not stop the operator', await atEscrow(payer, tonEscrowMessages.disableOperator()), 642);
+  eq('the operator stops itself', await atEscrow(stranger, tonEscrowMessages.disableOperator()), 0);
   eq('none', await operatorNow(), null);
   eq('nobody calls as the operator', await byOperator(t, release(0, M)), 'escrow 640');
   eq('a public call works without an operator', await byAnyone(t, giveNotice(M)), '0');
-  eq('already stopped', await atEscrow(owner, message(0x57e1e106).endCell()), 643);
+  eq('already stopped', await atEscrow(owner, tonEscrowMessages.disableOperator()), 643);
   eq('named again', await atEscrow(stranger, await setOperator(operator.address, [admin])), 0);
-  eq('the owner stops it too', await atEscrow(owner, message(0x57e1e106).endCell()), 0);
+  eq('the owner stops it too', await atEscrow(owner, tonEscrowMessages.disableOperator()), 0);
   await atEscrow(stranger, await setOperator(operator.address, [admin]));
   eq('the owner does not name one', await atEscrow(owner, await setOperator(owner.address, [wrong])), 522);
 
-  const list = quorumCell([a, b], 2);
-  for (const [label, bad] of [['an empty list', quorumCell([], 1)], ['a threshold of 0', quorumCell([a], 0)], ['a threshold above the number', quorumCell([a], 2)], ['nine admins', quorumCell(Array.from({ length: 9 }, passkey), 1)]] as [string, Cell][]) {
+  const list = adminList([a, b], 2);
+  for (const [label, bad] of [['an empty list', adminList([], 1)], ['a threshold of 0', adminList([a], 0)], ['a threshold above the number', adminList([a], 2)], ['nine admins', adminList(Array.from({ length: 9 }, passkey), 1)]] as [string, TonAdminList][]) {
     eq(`refused: ${label}`, await atEscrow(stranger, await propose(bad, [admin])), 525);
   }
-  eq('refused: the same admin twice in a list', await atEscrow(stranger, await propose(quorumCell([a, a], 2), [admin])), 525);
+  eq('refused: the same admin twice in a list', await atEscrow(stranger, await propose(adminList([a, a], 2), [admin])), 525);
   eq('a stranger without signatures', await atEscrow(stranger, await propose(list, null)), 641);
   eq('the admins announce a list', await atEscrow(stranger, await propose(list, [admin])), 0);
   eq('early', await atEscrow(stranger, apply(list)), 644);
@@ -969,14 +1019,14 @@ const shared = await deployEscrow([a, b, c], 2);
   eq('after its window', await atEscrow(stranger, apply(list)), 645);
   await atEscrow(stranger, await propose(list, [admin]));
   later(DAY);
-  eq('another list', await atEscrow(stranger, apply(quorumCell([a, b], 1))), 526);
+  eq('another list', await atEscrow(stranger, apply(adminList([a, b], 1))), 526);
   eq('applied by anyone', await atEscrow(stranger, apply(list)), 0);
   eq('the earlier admin is out', await byAdmins(t, freeze(M), [admin]), 'escrow 522');
   eq('two are needed now', (await adminState()).threshold, 2);
   eq('they act', await byAdmins(t, freeze(M), [a, b]), '0');
 
   // The owner's list waits as long as an upgrade, and the admins do not stop it.
-  const own = quorumCell([admin], 1);
+  const own = adminList([admin], 1);
   eq('the owner announces a list', await atEscrow(owner, await propose(own, null)), 0);
   eq('the admins do not cancel it', await atEscrow(stranger, await cancel([a, b])), 527);
   eq('nor replace it', await atEscrow(stranger, await propose(list, [a, b])), 527);
@@ -991,18 +1041,18 @@ const shared = await deployEscrow([a, b, c], 2);
   eq('an owner\'s list past its window blocks nobody', await atEscrow(stranger, await propose(list, [admin])), 0);
   eq('the owner may stop the admins\' list', await atEscrow(owner, await cancel(null)), 0);
 
-  const setOwner = message(0x57e1e10a).storeAddress(payer.address).endCell();
+  const setOwner = tonEscrowMessages.setOwner(payer.address);
   eq('a stranger does not change the owner', await atEscrow(stranger, setOwner), 641);
   eq('the owner announces another', await atEscrow(owner, setOwner, shared), 0);
   later(8 * DAY - 1);
-  eq('not yet', await atEscrow(payer, message(0x57e1e10b).endCell(), shared), 644);
-  eq('the owner cancels it until then', await atEscrow(owner, message(0x57e1e10c).endCell(), shared), 0);
+  eq('not yet', await atEscrow(payer, tonEscrowMessages.acceptOwner(), shared), 644);
+  eq('the owner cancels it until then', await atEscrow(owner, tonEscrowMessages.cancelOwnerChange(), shared), 0);
   later(1);
-  eq('gone', await atEscrow(payer, message(0x57e1e10b).endCell(), shared), 646);
+  eq('gone', await atEscrow(payer, tonEscrowMessages.acceptOwner(), shared), 646);
   await atEscrow(owner, setOwner, shared);
   later(8 * DAY);
-  eq('only the announced one', await atEscrow(stranger, message(0x57e1e10b).endCell(), shared), 646);
-  eq('accepted', await atEscrow(payer, message(0x57e1e10b).endCell(), shared), 0);
+  eq('only the announced one', await atEscrow(stranger, tonEscrowMessages.acceptOwner(), shared), 646);
+  eq('accepted', await atEscrow(payer, tonEscrowMessages.acceptOwner(), shared), 0);
   eq('the owner', (await chain.provider(shared).get('escrowOwner', [])).stack.readAddress().toString(), payer.address.toString());
 }
 
@@ -1011,11 +1061,12 @@ section('upgrade');
 {
   const nextReceiver = await build('merchant_escrow_receiver.tolk', (path, source) => (path === 'merchant_escrow_receiver.tolk' ? `${source}\nget fun codeMark(): int {\n    return 2;\n}\n` : source));
   const nextEscrow = await build('merchant_escrow.tolk', (path, source) => (path === 'merchant_escrow.tolk' ? `${source}\nget fun codeMark(): int {\n    return 2;\n}\n` : source));
-  const upgradeCell = (nonce: bigint, escrowPart: Cell | null, receiverPart: Cell | null) => beginCell().storeUint(nonce, 64).storeMaybeRef(escrowPart).storeMaybeRef(receiverPart).endCell();
+  const upgradeCell = (nonce: bigint, escrowPart: Cell | null, receiverPart: Cell | null): TonUpgrade => ({ nonce, escrowCode: escrowPart, receiverCode: receiverPart });
   const upgradeState = async () => { const stack = (await chain.provider(escrow).get('upgradeState', [])).stack; return { hash: stack.readBigNumber(), readyAt: stack.readNumber(), nonce: stack.readBigNumber(), version: stack.readNumber() }; };
-  const proposeUpgrade = (upgrade: Cell) => message(0x57e1e10d).storeRef(upgrade).endCell();
-  const applyUpgrade = (upgrade: Cell) => message(0x57e1e10e).storeRef(upgrade).endCell();
-  const cancelUpgrade = async (keys: Key[] | null) => message(0x57e1e10f).storeMaybeRef(keys ? await signatures(keys, cellHash(beginCell().storeUint(0x57e1ad24, 32).storeUint((await upgradeState()).hash, 256).endCell())) : null).endCell();
+  const proposeUpgrade = tonEscrowMessages.proposeUpgrade;
+  const applyUpgrade = tonEscrowMessages.applyUpgrade;
+  const cancelUpgrade = async (keys: Key[] | null) =>
+    tonEscrowMessages.cancelUpgrade(keys && await signatures(keys, tonEscrowAdminActions.cancelUpgrade(hex256((await upgradeState()).hash))));
   const old = await funded({}, 10n * M);
   await byOperator(old, release(0, 4n * M)); await got();
   const unborn = terms({});
@@ -1026,6 +1077,7 @@ section('upgrade');
   eq('a wrong number', await atEscrow(owner, proposeUpgrade(upgradeCell(1n, nextEscrow, null))), 648);
   eq('nothing to change', await atEscrow(owner, proposeUpgrade(upgradeCell(0n, null, null))), 648);
   eq('the owner announces', await atEscrow(owner, proposeUpgrade(both)), 0);
+  eq('its hash is the package\'s', hex256((await upgradeState()).hash), toHex(tonUpgradeCell(both).hash()));
   eq('not a second one meanwhile', await atEscrow(owner, proposeUpgrade(upgradeCell(1n, nextEscrow, null))), 647);
   eq('early', await atEscrow(stranger, applyUpgrade(both)), 644);
   eq('a stranger does not cancel', await atEscrow(stranger, await cancelUpgrade(null)), 641);
@@ -1039,7 +1091,7 @@ section('upgrade');
 
   // A stolen owner key: its upgrade and its admin list, both at once — the admins still cancel the upgrade in time.
   const third = upgradeCell(2n, nextEscrow, nextReceiver);
-  await atEscrow(owner, await propose(quorumCell([passkey()], 1), null));
+  await atEscrow(owner, await propose(adminList([passkey()], 1), null));
   await atEscrow(owner, proposeUpgrade(third));
   later(8 * DAY - 1);
   eq('a second before both are due the admins are still the admins', await atEscrow(stranger, await cancelUpgrade([admin])), 0);
@@ -1130,17 +1182,16 @@ section('limits of strangers and admins');
   eq('and is released', await byOperator(ton, release(0, toNano('0.999'))), '0');
 
   // Admin lists.
-  const list = (keys: Key[], n: number) => message(0x57e1e107).storeRef(quorumCell(keys, n)).storeMaybeRef(null).endCell();
+  const list = (keys: Key[], n: number) => tonEscrowMessages.proposeAdmins(adminList(keys, n), null);
   const [a, b, c] = [passkey(), passkey(), passkey()];
   const at = await deployEscrow([a, b, c], 2);
   eq('one Passkey under two y', await atEscrow(owner, list([a, { ...a, y: a.y + 2n }], 2), at), 525);
   eq('the mirrored key', await atEscrow(owner, list([a, b, { ...a, y: a.y ^ 1n }], 2), at), 525);
-  const name = cellHash(beginCell().storeUint(0x57e1ad23, 32).storeAddress(stranger.address).endCell());
-  const one = message(0x57e1e105).storeAddress(stranger.address).storeRef(await signatures([a], name, { at, validUntil: chain.now! + 30 * DAY })).endCell();
+  const one = await setOperator(stranger.address, [a], { at, validUntil: chain.now! + 30 * DAY });
   eq('one signature of two', await atEscrow(stranger, one, at), 529);
   eq('a list with a lower threshold', await atEscrow(owner, list([a], 1), at), 0);
   later(8 * DAY);
-  eq('applies', await atEscrow(stranger, apply(quorumCell([a], 1)), at), 0);
+  eq('applies', await atEscrow(stranger, apply(adminList([a], 1)), at), 0);
   eq('the earlier signature is void', await atEscrow(stranger, one, at), 523);
 }
 
@@ -1264,11 +1315,11 @@ section('messages in any order');
     for (const [n, a] of Object.entries(who)) start.set(n, await jettons(usdt, a));
     let queue: Message[] = []; let open: { total: bigint; merchant: bigint } | null = null;
     const arrivals: { at: number; amount: bigint }[] = []; let left = 0n; let frozenTotal = 0n; let frozen = 0n; let over = false;
-    const refunds = new Map<string, number>(); const sentRefunds: { cell: Cell; amount: bigint }[] = [];
+    const refunds = new Map<string, number>(); const sentRefunds: { action: TonReceiverAction | Cell; amount: bigint }[] = [];
     const releasesBySeq = new Map<number, number>();
     let seqSeen = 0; let balance = 0n;
     const push = (from: Address, body: Cell, value = toNano('0.7')) => queue.push({ info: { type: 'internal', ihrDisabled: true, bounce: true, bounced: false, src: from, dest: escrow, value: { coins: value }, ihrFee: 0n, forwardFee: 0n, createdLt: 0n, createdAt: 0 }, body });
-    const call = (op: number, action: Cell) => beginCell().storeUint(op, 32).storeUint(7, 64).storeBit(rnd(6) === 0).storeRef(t.cell).storeRef(action).endCell();
+    const call = (op: number, action: TonReceiverAction | Cell) => callBody(op, t, action, rnd(6) === 0);
     const deliver = async () => {
       const pairs = [...new Set(queue.map(key))]; if (!pairs.length) return false;
       if (rnd(40) === 0) later(rnd(900));
@@ -1344,15 +1395,15 @@ section('messages in any order');
       const k = rnd(15);
       if (k <= 1) { const a = BigInt(1 + rnd(50_000_000)); await mint(usdt, to, a); arrivals.push({ at: chain.now!, amount: a }); }
       else if (k <= 3) { const a = rnd(3) ? (free > 0n ? free : 1n) : part(free); const b = call(0x57e1e101, release(seq, a, a * BigInt(t.input.welsentBps) / 10000n, a / 5n < 1_000_000n ? a / 5n : 1_000_000n, rnd(5) === 0)); for (let i = 0; i <= rnd(3); i += 1) push(operator.address, b); }
-      else if (k === 4) { const a = part(free); const c = refundSigned(t, { to: buyer, amount: a, validUntil: chain.now! + HOUR * 5 }); sentRefunds.push({ cell: c, amount: a }); push(operator.address, call(0x57e1e101, c)); if (rnd(2)) push(operator.address, call(0x57e1e101, c)); }
-      else if (k === 5 && sentRefunds.length) push(operator.address, call(0x57e1e101, sentRefunds[rnd(sentRefunds.length)]!.cell));
+      else if (k === 4) { const a = part(free); const c = refundSigned(t, { to: buyer, amount: a, validUntil: chain.now! + HOUR * 5 }); sentRefunds.push({ action: c, amount: a }); push(operator.address, call(0x57e1e101, c)); if (rnd(2)) push(operator.address, call(0x57e1e101, c)); }
+      else if (k === 5 && sentRefunds.length) push(operator.address, call(0x57e1e101, sentRefunds[rnd(sentRefunds.length)]!.action));
       else if (k <= 7) push(stranger.address, call(0x57e1e102, giveNotice(rnd(2) ? (free > 0n ? free : 1n) : part(free))));
       else if (k <= 9) push(payer.address, call(0x57e1e102, releaseNoticed));
-      else if (k === 10) { const a = rnd(6) ? part(free / 3n) : part(free - 1n); const act = freeze(a); push(stranger.address, beginCell().storeUint(0x57e1e103, 32).storeUint(7, 64).storeRef(t.cell).storeRef(act).storeRef(await signatures([admin], receiverAction(t, act))).endCell()); }
-      else if (k === 11) { const s = await state(t); if (s.frozen > s.cleared) { const act = releaseFrozen((s.frozen - s.cleared + 1n) / 2n); push(stranger.address, beginCell().storeUint(0x57e1e103, 32).storeUint(7, 64).storeRef(t.cell).storeRef(act).storeRef(await signatures([admin], receiverAction(t, act))).endCell()); } push(stranger.address, call(0x57e1e102, releaseCleared(part((await state(t)).cleared)))); }
+      else if (k === 10) { const a = rnd(6) ? part(free / 3n) : part(free - 1n); const act = freeze(a); push(stranger.address, await adminsBody(t, act, [admin])); }
+      else if (k === 11) { const s = await state(t); if (s.frozen > s.cleared) { const act = releaseFrozen((s.frozen - s.cleared + 1n) / 2n); push(stranger.address, await adminsBody(t, act, [admin])); } push(stranger.address, call(0x57e1e102, releaseCleared(part((await state(t)).cleared)))); }
       else if (k === 12) later([rnd(1200), rnd(1200), rnd(3 * DAY), HOLD + HOUR][rnd(4)]!);
       else if (k === 13) push(operator.address, call(0x57e1e101, bound ? refundPayer(seq, part(free)) : sendOther(own, M, false, seq)));
-      else push(stranger.address, beginCell().storeUint(0x57e1e104, 32).storeUint(0, 64).storeBuffer(t.cell.hash()).endCell());
+      else push(stranger.address, tonEscrowMessages.upgradeReceiver(t.typed!));
       if (rnd(2)) {
         // Answers about other transfers from the merchant's wallet, and any from a stranger.
         const real = rnd(2) === 0; const number = BigInt(rnd(STEPS * 2)) * 8n + (real ? [0n, 2n, 3n, 4n, 6n][rnd(5)]! : 1n);

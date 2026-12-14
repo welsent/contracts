@@ -695,6 +695,12 @@ holdPeriod, ext = 0}`, `Terms {template, index, refundTo}`. The receiver is a mi
 merchant, the treasury and the platform different from each other, the token and the escrow; `refundTo` only with `mode`
 1 (INSTANT) and never one of them. Clones point at `receiverImplementation`, which no upgrade can change.
 
+`@welsent/signing/merchant-escrow` computes the same addresses, refusals, digests and calls off chain. The contract never
+sees the merchant's signature of a template; whoever shows or pays an address checks it there: one Passkey signature
+covers templates of several networks, its challenge is `keccak256(abi.encode(keccak256("Welsent.EscrowTemplates.v1"), root))`
+over the sorted-pair Merkle root of `keccak256(abi.encode(keccak256("Welsent.EscrowTemplate.v1"), chainId, escrow,
+templateHash))`. The bare root is not signed: a payout mandate is.
+
 ### Accounting
 
 Per receiver and token: `out` — everything that has left or was set aside, ever; `frozen`; `owedTotal`; `seq` — the

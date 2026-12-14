@@ -8,6 +8,8 @@ solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
+# test/WelsentEscrowSigning.t.sol reads what @welsent/signing computes.
+fs_permissions = [{ access = "read", path = "./signing/vectors" }]
 remappings = [
   "forge-std/=lib/forge-std/src/",
   "solady/=lib/solady/src/",

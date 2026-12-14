@@ -639,11 +639,11 @@ pnpm test                                     # ton/test/*.test.ts in @ton/sandb
 npx tsx deploy/ton/compile.ts welsent_wallet.tolk   # prints BoC size and code hash
 ```
 
-Tests build every message with `signing/` (`ton.ts`, `ton-escrow.ts`, `ton-executors.ts`) and check exact exit codes:
+Tests build every message with `signing/` (`ton.ts`, `ton-escrow.ts`, `ton-executors.ts`, `ton-merchant-escrow.ts`) and check exact exit codes:
 `wallet.test.ts`, `wallet-v12.test.ts` (known recipients), `send-message.test.ts`, `recovery.test.ts`,
 `recovery-v11.test.ts` (recovery above root, the recovery policies and 2 of 2, exit address, executors registry), `registry.test.ts`, `escrow.test.ts`
-and `merchant-escrow.test.ts` (with the reference jetton; the last builds its messages itself and ends with random
-sequences against a model of the money: `FUZZ_RUNS`, `FUZZ_STEPS`, `FUZZ_SEED`). Several start from `ton/legacy/` code and move to the current code by `SetCode`.
+and `merchant-escrow.test.ts` (with the reference jetton; the last compares the package's receiver addresses, refused terms
+and refund signature checks with the contract's answers, and ends with random sequences against a model of the money: `FUZZ_RUNS`, `FUZZ_STEPS`, `FUZZ_SEED`). Several start from `ton/legacy/` code and move to the current code by `SetCode`.
 
 `artifacts/ton/` holds `welsent_wallet-v1.json` … `welsent_wallet-v15.json` (BoC and code hash of every wallet code a
 wallet may run; v13 and v14 are in `ton/legacy/`), `welsent_escrow.json` and `welsent_escrow_receiver.json`.

@@ -107,7 +107,7 @@ to the merchant; its cold owner key can upgrade it in 8 public days, and the own
 | ID | Invariant | Where |
 |---|---|---|
 | S1 | A signature for one wallet, contract or program, chain and nonce never verifies for another (A7) | `@welsent/signing` encodings, checked by every contract |
-| S2 | What a signer is shown is what the contract verifies: every transaction in the contract tests is built with `@welsent/signing` | `signing/`, the tests of every family |
+| S2 | What a signer is shown is what the contract verifies: every transaction in the TON and Solana tests is built with `@welsent/signing`; `WelsentEscrow` runs its calls in `WelsentEscrowSigning.t.sol` | `signing/`, the tests of every family |
 
 ## 5. Accepted limits
 

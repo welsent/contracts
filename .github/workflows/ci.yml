@@ -56,6 +56,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @welsent/signing build
       - run: pnpm --filter @welsent/signing typecheck
+      - run: pnpm --filter @welsent/signing test
       # The programs at their declared ids, in the image the deployments are built with.
       - name: Build the Solana programs
         run: solana/build.sh
