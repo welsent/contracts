@@ -53,7 +53,8 @@ const proxy = await deployOnce(tron, {
 if (!proxy) process.exit(0);
 
 const escrow = await tron.contract(escrowArtifact.abi, proxy.address);
-const read = async (name) => tron.address.fromHex(await escrow[name]().call());
+// TronWeb gives a named return value as a list.
+const read = async (name) => tron.address.fromHex([await escrow[name]().call()].flat()[0]);
 const onChain = {
   implementation: await read('implementation'), owner: await read('owner'), operator: await read('operator'),
   admins: (await escrow.admins().call()).length, threshold: Number(await escrow.adminThreshold().call()),

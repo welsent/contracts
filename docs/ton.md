@@ -539,6 +539,9 @@ shortest hold, 1 minute for a notice's bucket, 1 hour for the 8 days.
 - If the issuer takes jettons from the receiver, a notice that covers more than is left fails (634); the operator releases
   the rest.
 - The escrow needs some TON of its own for storage.
+- A receiver's first call that moves jettons must carry about 0.6 TON (0.08 of it delivers the code), later ones about 0.45;
+  what is left returns. When a receiver throws (608 for too little), the value stays on the escrow: emulate a call before
+  sending it.
 
 In the sandbox with the reference jetton: the first release with three parts ≈ 0.11 TON (it also deploys the recipients'
 jetton wallets), the next ≈ 0.055, a notice ≈ 0.021.
