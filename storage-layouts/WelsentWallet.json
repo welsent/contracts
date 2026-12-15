@@ -184,5 +184,11 @@
     "slot": 32,
     "offset": 0,
     "type": "address"
+  },
+  {
+    "label": "recoveryKeyCount",
+    "slot": 32,
+    "offset": 20,
+    "type": "uint8"
   }
 ]
