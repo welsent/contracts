@@ -42,7 +42,11 @@ export type SignerChange = { action: 'ADD' | 'ADD_KNOWN_ONLY'; x: Hex; y: Hex } 
  * built on an earlier one of its set to the new address (`previousMandateValidators`); the earlier rows stay here so
  * those accounts can still be operated.
  */
-const ROOT_VALIDATOR_OF: ReadonlyArray<{ mandateValidator: Hex; rootValidator: Hex; recoveryModule?: Hex; feeAllowance?: boolean; backupExecutor?: boolean; executorsRegistry?: boolean; recoveryAboveRoot?: boolean; welsentPaymaster?: boolean; knownChange?: boolean; selfPaid?: boolean; executorApproval?: boolean; v3: boolean; knownOnly: boolean; ownerDelay: boolean; environment: 'TESTNET' | 'MAINNET' }> = [
+const ROOT_VALIDATOR_OF: ReadonlyArray<{ mandateValidator: Hex; rootValidator: Hex; recoveryModule?: Hex; feeAllowance?: boolean; backupExecutor?: boolean; executorsRegistry?: boolean; recoveryAboveRoot?: boolean; welsentPaymaster?: boolean; knownChange?: boolean; selfPaid?: boolean; executorApproval?: boolean; recoveryTwoOfTwo?: boolean; v3: boolean; knownOnly: boolean; ownerDelay: boolean; environment: 'TESTNET' | 'MAINNET' }> = [
+  // v14 (2026-12-14, deployed on the four testnets 2026-12-15): the recovery policy 2 of 2 — both keys start a recovery,
+  // one approval cancels (`recoveryTwoOfTwo`); salts mandate-validator.v14, recovery-module.v16, root-validator.v14
+  // (VERSION 14). Testnets only: mainnet stays on v12 until v14 is deployed and proposed there.
+  { mandateValidator: '0xd3F6C7106DB78CB1f75BaB71583e335fF75ae587', rootValidator: '0x3d2aF506679c5042885E1C425917F0dE5215852b', recoveryModule: '0x7d3fFEC18877bB9b4269e59ad9570a135a32A06E', feeAllowance: true, executorsRegistry: true, recoveryAboveRoot: true, welsentPaymaster: true, knownChange: true, selfPaid: true, executorApproval: true, recoveryTwoOfTwo: true, v3: true, knownOnly: true, ownerDelay: true, environment: 'TESTNET' },
   // v13 (2026-12-08): a due plan and a gas-free root signature also through Pimlico's verifying mode, with the executor's
   // approval of the userOpHash (`withExecutorApproval`) — Welsent's paymaster unstaked must not stop them (R3-17); salts
   // mandate-validator.v13, recovery-module.v15, root-validator.v13 (VERSION 13). Addresses computed by
