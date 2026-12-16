@@ -262,6 +262,8 @@ export const TON_ROOT_DELAY_VERSION = 8;
 export const TON_FEE_ALLOWANCE_VERSION = 10;
 /** The first version where recovery ranks above root (the recovery keys cancel, root + recovery keys resolve), the exit address. */
 export const TON_RECOVERY_ABOVE_ROOT_VERSION = 11;
+/** The first code with the 2-of-2 recovery policy (two keys, both start a recovery, one cancels). */
+export const TON_RECOVERY_TWO_OF_TWO_VERSION = 15;
 /** The first wallet code that adds a known recipient by an amount-0 item and forgets one (exits 442/443). */
 export const TON_KNOWN_CHANGE_VERSION = 12;
 /** The first version with Welsent's backup executor in the initial data (`walletData({ backup })`, with a registry) — the address. */

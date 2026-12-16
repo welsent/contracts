@@ -179,6 +179,8 @@ export const TRON_FEE_ALLOWANCE_VERSION = 9;
 export const TRON_KNOWN_CHANGE_VERSION = 12;
 /** The first version where recovery ranks above root — the recovery keys cancel (`cancelRecovery(request, approvals)`), not the root key. */
 export const TRON_RECOVERY_ABOVE_ROOT_VERSION = 11;
+/** The first version with the 2-of-2 recovery policy (two keys, both start a recovery, one cancels; factory v15). */
+export const TRON_RECOVERY_TWO_OF_TWO_VERSION = 15;
 /** The first version of wallets with Welsent's backup executor beside the primary — in the factory's salt (`createWallet` of six). */
 export const TRON_BACKUP_EXECUTOR_VERSION = 11;
 /**

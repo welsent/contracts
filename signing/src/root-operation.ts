@@ -208,6 +208,14 @@ export function recoveryModuleRanksAboveRoot(recoveryModule: Hex): boolean {
 }
 
 /**
+ * Whether this `RecoveryModule` takes the 2-of-2 recovery policy (recovery module v16 and later): two keys, both needed to
+ * start a recovery, one to cancel. An earlier module refuses a threshold equal to the number of keys above one.
+ */
+export function recoveryModuleTwoOfTwo(recoveryModule: Hex): boolean {
+  return ROOT_VALIDATOR_OF.some((candidate) => candidate.recoveryModule?.toLowerCase() === recoveryModule.toLowerCase() && candidate.recoveryTwoOfTwo === true);
+}
+
+/**
  * Whether this `MandateValidator` adds a known recipient without a transfer and forgets one (v10 and later):
  * an earlier one would pay an amount-0 item's fee leg without marking anything, or refuse the sentinel token.
  */
