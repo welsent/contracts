@@ -649,7 +649,9 @@ and `merchant-escrow.test.ts` (with the reference jetton; the last compares the 
 and refund signature checks with the contract's answers, and ends with random sequences against a model of the money: `FUZZ_RUNS`, `FUZZ_STEPS`, `FUZZ_SEED`). Several start from `ton/legacy/` code and move to the current code by `SetCode`.
 
 `artifacts/ton/` holds `welsent_wallet-v1.json` … `welsent_wallet-v15.json` (BoC and code hash of every wallet code a
-wallet may run; v13 and v14 are in `ton/legacy/`), `welsent_escrow.json` and `welsent_escrow_receiver.json`.
+wallet may run; v13 and v14 are in `ton/legacy/`), `welsent_escrow.json`, `welsent_escrow_receiver.json` and
+`merchant_receiver_start.json` — the start code of the merchant escrow's receivers: a receiver's address is made of it,
+so whoever recomputes an address offline (`tonReceiverAddress`) takes it from here.
 Code hashes of the current sources with Tolk 1.4.2:
 
 | Contract | Code hash |
@@ -659,6 +661,7 @@ Code hashes of the current sources with Tolk 1.4.2:
 | `legacy/v13_welsent_wallet.tolk` | `8d1fed86020fcfed6ab16e9ff949679c30a5a2f421091384e3285a24a4898bdb` |
 | `welsent_escrow.tolk` | `33fdee83938098c1fdb4797e1bdf48c4dd71fc9c4bd6bea9469382b64b68c907` |
 | `welsent_escrow_receiver.tolk` | `4269f8371eb6f6330ebb0704b682b2c2f0baa767566d472f25723733ad3450be` |
+| `merchant_receiver_start.tolk` | `4fc791f935ce6b27a9553122b30404ac3165973503506ee029f88d5be99727dc` |
 | `welsent_registry.tolk` | `101749aeee612df080a8a141da65e08433454482e488678d35d45300a7690ced` |
 | `welsent_executors.tolk` | `5ea29e0383f63fcdb626659b39b7f13bc70a589df3feec949b7f81ad6237067d` |
 
