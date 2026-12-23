@@ -12,7 +12,7 @@ import { Address, beginCell, Cell, type Message, contractAddress, Dictionary, to
 import { Blockchain, type SandboxContract, type TreasuryContract } from '@ton/sandbox';
 import { runTolkCompiler } from '@ton/tolk-js';
 import type { P256Key } from '@welsent/signing/assertion';
-import { authorityHash, certificateDigest, EscrowTermsError, refundDigest, verifyRefundSignature, type RefundSignature } from '@welsent/signing/merchant-escrow';
+import { authorityHash, certificateDigest, EscrowTermsError, refundDigest, refundGasCap, verifyRefundSignature, type RefundSignature } from '@welsent/signing/merchant-escrow';
 import type { MandateWebAuthn } from '@welsent/signing/mandate';
 import {
   accountId, parseTonFinished, TON_MERCHANT_ESCROW_ERRORS, tonAdminListCell, tonCallBody, tonCallByAdminsBody, tonEscrowAdminActions, tonEscrowAdminDigest, tonEscrowData,
@@ -221,7 +221,7 @@ function refundSigned(t: Terms, input: RefundInput, from = escrow): TonReceiverA
   const action: TonReceiverAction = { kind: 'RefundSigned', to: input.to, amount: input.amount, gas: refund.gas, refundId, validUntil, signature, close: input.close ?? false };
   if (input.scheme === undefined) {
     const origins = environment === 'MAINNET' ? [WINDOW] : ['https://sign.welsent.dev', 'http://localhost:5190'];
-    opinions.set(action, () => verifyRefundSignature({ refund, templateHash, authority: hex256(t.input.authority), signature, origins, now: chain.now! }));
+    opinions.set(action, () => verifyRefundSignature({ refund, gasCap: refundGasCap(t.typed!.template, refund.amount), templateHash, authority: hex256(t.input.authority), signature, origins, now: chain.now! }));
     return action;
   }
   const cell = tonReceiverActionCell(action);
@@ -278,7 +278,7 @@ async function send(from: SandboxContract<TreasuryContract>, op: number, t: Term
 }
 /** The package and the contract on the same refund signatures; each disagreement by its answer. */
 const refunds = { accepted: 0, refused: 0, disagreed: [] as string[] };
-const SIGNATURE_REFUSED = ['receiver 523', 'receiver 612', 'receiver 613', 'receiver 616', 'receiver 617', 'receiver 618'];
+const SIGNATURE_REFUSED = ['receiver 523', 'receiver 612', 'receiver 613', 'receiver 616', 'receiver 617', 'receiver 618', 'receiver 623'];
 async function byOperator(t: Terms, action: TonReceiverAction | Cell, options: CallOptions = {}) {
   const opinion = action instanceof Cell ? undefined : opinions.get(action)?.();
   const result = outcome(await send(operator, OPERATOR, t, action, options), receiverOf(t, options.at ?? escrow), options.at);
@@ -317,7 +317,7 @@ async function byAdmins(t: Terms, action: TonReceiverAction, keys = [admin], opt
 // ---- Reading ----
 async function state(t: Terms, at = escrow) {
   const stack = (await chain.provider(receiverOf(t, at)).get('receiverState', [])).stack;
-  return { out: stack.readBigNumber(), frozen: stack.readBigNumber(), cleared: stack.readBigNumber(), owed: stack.readBigNumber(), seq: stack.readNumber(), waits: stack.readBoolean(), version: stack.readNumber() };
+  return { out: stack.readBigNumber(), frozen: stack.readBigNumber(), cleared: stack.readBigNumber(), owed: stack.readBigNumber(), seq: stack.readNumber(), waits: stack.readBoolean(), version: stack.readNumber(), refundGas: stack.readBigNumber() };
 }
 async function owedTo(t: Terms, to: Address) {
   const args = new TupleBuilder(); args.writeAddress(to);
@@ -558,23 +558,34 @@ section('refunds');
   await paid('nothing moved', '');
   eq('at the cap', await byOperator(less, refundPayer(0, 10n * M, 300_000n)), '0');
   await paid('to the payer less the fee, the fee to the treasury', 'treasury 300000, buyer 9700000');
-  eq('at 20%', await byOperator(less, refundPayer(1, M, 200_000n)), '0');
+  eq('the caps are for all the operator\'s refunds together', await byOperator(less, refundPayer(1, M, 1n)), 'receiver 623');
+  eq('another one goes whole', await byOperator(less, refundPayer(1, M)), '0');
+  await paid('whole', 'buyer 1000000');
+  eq('the getter tells what was taken', (await state(less)).refundGas, 300_000n);
+  const parts = await funded({ mode: 1, refundTo: buyer }, 10n * M);
+  eq('at 20%', await byOperator(parts, refundPayer(0, M, 200_000n)), '0');
   await paid('split', 'treasury 200000, buyer 800000');
+  eq('together above 20%', await byOperator(parts, refundPayer(1, M, 1n)), 'receiver 623');
+  eq('together above the cap of the terms', await byOperator(parts, refundPayer(1, 9n * M, 100_001n)), 'receiver 623');
+  eq('an old call again', await byOperator(parts, refundPayer(0, M, 200_000n)), '631');
+  eq('together at the cap', await byOperator(parts, refundPayer(1, 9n * M, 100_000n)), '0');
+  await paid('split', 'treasury 100000, buyer 8900000');
   eq('a signed one', await byOperator(less, refundSigned(less, { to: buyer, amount: 5n * M, gas: 300_000n })), '0');
   await paid('split', 'treasury 300000, buyer 4700000');
+  eq('what the merchant signed is not counted with the operator\'s', (await state(less)).refundGas, 300_000n);
   ok('the books count the whole', (await state(less)).out === 16n * M);
   eq('notice', await byAnyone(less, giveNotice(5n * M)), '0');
   later(HOLD + 2 * HOUR);
   eq('a due notice', await byAnyone(less, releaseNoticed), '0');
   await paid('gives the payer everything', 'buyer 5000000');
   // Too little TON for the two transfers is refused at the start; whatever is taken pays both.
-  const cheap = await funded({ mode: 1, refundTo: buyer }, 100n * M);
+  const cheap = await funded({ mode: 1, refundTo: buyer, refundGas: 50n * M }, 1000n * M);
   await byAnyone(cheap, prepareWallet);
   let refusedLow = 0; let paidBoth = 0; let half = 0; let count = 0;
   for (let value = toNano('0.36'); value <= toNano('0.48'); value += toNano('0.01')) {
-    const code = await byOperator(cheap, refundPayer(count, 5n * M, 300_000n), { value });
+    const code = await byOperator(cheap, refundPayer(count, 50n * M, 300_000n), { value });
     const moved = gave(await got());
-    if (code === 'receiver 608' && moved === '') refusedLow += 1; else if (code === '0' && moved === 'treasury 300000, buyer 4700000') { paidBoth += 1; count += 1; } else half += 1;
+    if (code === 'receiver 608' && moved === '') refusedLow += 1; else if (code === '0' && moved === 'treasury 300000, buyer 49700000') { paidBoth += 1; count += 1; } else half += 1;
   }
   ok(`the call's TON: ${refusedLow} refused, ${paidBoth} paid both, ${half} otherwise`, refusedLow > 0 && paidBoth > 0 && half === 0);
   const none = await funded({ mode: 1, refundTo: buyer, refundGas: 0n }, M);
@@ -859,6 +870,21 @@ section('refused transfers');
   eq('a refund the own wallet refuses', await byOperator(bound, refundPayer(0, 10n * M, 300_000n)), '0');
   eq('stays owed to the payer', await owedTo(bound, blockedPayer), 9_700_000n);
   eq('the network fee is not', await owedTo(bound, treasury), 0n);
+  // The payer's own wallet refuses: the money comes back without a word, the operator repeats the refund.
+  const returned = await funded({ minter: blocking, mode: 1, refundTo: inBlocked }, 10n * M);
+  await got(blocking);
+  const treasuryHas = await jettons(blocking, treasury);
+  eq('a refund the payer\'s wallet refuses', await byOperator(returned, refundPayer(0, 10n * M, 300_000n)), '0');
+  eq('the money is back', await jettons(blocking, receiverOf(returned)), 9_700_000n);
+  for (let round = 1; round < 6; round += 1) await byOperator(returned, refundPayer(round, 9_700_000n, 300_000n));
+  eq('no second network fee', await byOperator(returned, refundPayer(1, 9_700_000n, 1n)), 'receiver 623');
+  eq('repeated without it', await byOperator(returned, refundPayer(1, 9_700_000n)), '0');
+  eq('nothing more left', await jettons(blocking, receiverOf(returned)), 9_700_000n);
+  eq('the treasury has one fee', await jettons(blocking, treasury) - treasuryHas, 300_000n);
+  await got(blocking);
+  const neither = await funded({ minter: blocking, mode: 1, refundTo: blockedPayer, treasury: blockedPlatform }, 10n * M);
+  eq('the own wallet refuses both parts', await byOperator(neither, refundPayer(0, 10n * M, 300_000n)), '0');
+  ok('each is owed its own', await owedTo(neither, blockedPayer) === 9_700_000n && await owedTo(neither, blockedPlatform) === 300_000n);
   const poor = await funded({ minter: blocking, mode: 1, refundTo: buyer, treasury: blockedPayer }, 10n * M);
   await got(blocking);
   eq('a refund with a treasury that cannot be paid', await byOperator(poor, refundPayer(0, 10n * M, 300_000n)), '0');
@@ -1463,7 +1489,7 @@ section('messages in any order');
       else if (k === 10) { const a = rnd(6) ? part(free / 3n) : part(free - 1n); const act = freeze(a); push(stranger.address, await adminsBody(t, act, [admin])); }
       else if (k === 11) { const s = await state(t); if (s.frozen > s.cleared) { const act = releaseFrozen((s.frozen - s.cleared + 1n) / 2n); push(stranger.address, await adminsBody(t, act, [admin])); } push(stranger.address, call(0x57e1e102, releaseCleared(part((await state(t)).cleared)))); }
       else if (k === 12) later([rnd(1200), rnd(1200), rnd(3 * DAY), HOLD + HOUR][rnd(4)]!);
-      else if (k === 13) push(operator.address, call(0x57e1e101, bound ? ((a) => refundPayer(seq, a, a / 5n < 700_000n ? a / 5n : 700_000n))(part(free)) : sendOther(own, M, false, seq)));
+      else if (k === 13) push(operator.address, call(0x57e1e101, bound ? ((a) => refundPayer(seq, a, rnd(2) ? a / 50n : 0n))(part(free)) : sendOther(own, M, false, seq)));
       else push(stranger.address, tonEscrowMessages.upgradeReceiver(t.typed!));
       if (rnd(2)) {
         // Answers about other transfers from the merchant's wallet, and any from a stranger.
@@ -1479,6 +1505,7 @@ section('messages in any order');
     for (const [n, a] of Object.entries(who)) { gone[n] = await jettons(usdt, a) - start.get(n)!; sum += gone[n]!; }
     balance = await jettons(usdt, to); const arrived = arrivals.reduce((s, a) => s + a.amount, 0n); const s = await state(t);
     if (sum + balance !== arrived) fail('conservation', { sum, balance, arrived });
+    if (s.refundGas > 700_000n) fail('network fees of the operator\'s refunds', { taken: s.refundGas });
     if (s.out !== left + frozenTotal || s.frozen !== frozen || s.owed !== 0n) fail('books', { out: s.out, left, frozenTotal, frozen, f: s.frozen });
     if (!over && balance !== arrived - s.out + s.frozen) fail('balance', { balance });
     // Liveness: whatever is free can be released at the end.

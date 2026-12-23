@@ -859,6 +859,14 @@ contract WelsentEscrowRefundTest is EscrowFixture {
         assertEq(usd.balanceOf(payer), 100e6);
     }
 
+    function test_noSignedNetworkFeeInAnotherToken() public {
+        Terms memory terms = batch(1);
+        other.mint(escrow.receiverOf(terms), 100e6);
+        RefundProof memory proof = signedWithGas(terms, address(other), 100e6, 1);
+        vm.expectRevert(WelsentEscrow.FeeInOtherToken.selector);
+        refundWithGas(terms, address(other), 100e6, 1, proof);
+    }
+
     function test_noNetworkFeeInAnotherToken() public {
         Terms memory terms = bound();
         other.mint(escrow.receiverOf(terms), 100e6);

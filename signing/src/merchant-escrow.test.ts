@@ -238,13 +238,20 @@ describe('a merchant\'s template', () => {
 
 describe('a refund signature', () => {
   const check = (change: Partial<Parameters<typeof verifyRefundSignature>[0]> = {}) => verifyRefundSignature({
-    refund: refundBase, templateHash: templateHash(template), authority: template.authority, signature: byMerchant, origins: [WINDOW], now: NOW, ...change,
+    refund: refundBase, gasCap: refundGasCap(template, refundBase.amount), templateHash: templateHash(template), authority: template.authority, signature: byMerchant, origins: [WINDOW], now: NOW, ...change,
   });
   const server = (change: Partial<typeof certificate> = {}, now = NOW) => check({ refund: serverRefund, signature: { ...byServer, certificate: { ...certificate, ...change } }, now });
 
   it('is accepted from the merchant and from a certified key', () => {
     expect(check()).toBe(true);
     expect(server()).toBe(true);
+  });
+
+  it('is refused when the network fee is above the cap', () => {
+    expect(refundBase.gas).toBeGreaterThan(0n);
+    expect(check({ gasCap: refundBase.gas })).toBe(true);
+    expect(check({ gasCap: refundBase.gas - 1n })).toBe(false);
+    expect(check({ gasCap: 0n })).toBe(false);
   });
 
   it('is refused for another refund, key, page or time', () => {

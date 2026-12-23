@@ -494,8 +494,9 @@ the merchant was paid.
   refuses returns to the balance and is free again.
 - Terms without a minter are in TON: no proof, paid at once.
 - A refund's `gas` — its network fee, part of `amount` — goes to the treasury, the rest to the payer: at most
-  `maxGasPerRefund` of the terms and 20% of the amount (623). It leaves together with the refund, after the proof: a refund
-  that is refused or dropped costs nothing. A notice released to a bound payer has none: its caller paid the network.
+  `maxGasPerRefund` of the terms and 20% of the amount (623). It leaves together with the refund, after the proof: an
+  operation that is refused or dropped costs nothing. The fees of all `RefundPayer` calls of a receiver together (the last
+  value of `receiverState`) stay within the caps of one: see 5a.6. A notice released to a bound payer has none: its caller paid the network.
 
 The result is `Finished { queryId, code, seq }` to the caller: 0 — done; 630 busy, 631 another `seq`, 632 the amount, 633 no
 due notice, 634 the balance is smaller or the wallet refused, 635 an earlier notice covers as much.
@@ -529,8 +530,8 @@ shortest hold, 1 minute for a notice's bucket, 1 hour for the 8 days.
 
 - Anyone can keep a receiver busy for the seconds of one proof at about 0.02 TON a time, or of a refused one (a notice of
   more than there is) at about 0.004; the operator repeats its call.
-- If the payer's own wallet refuses a refund, the money returns here without a word, but its network fee has left:
-  repeat it with `gas` 0.
+- If the payer's own wallet refuses a refund, the money returns here without a word, but its network fee has left.
+  The operator repeats it, with no more `gas` than the caps leave; a signed refund needs a new signature of the merchant.
 - While the issuer blocks the merchant's wallet, every attempt to release keeps the receiver busy for 10 minutes.
 - If the issuer blocks the receiver's transfers to a bound payer, a notice makes the money `owed` to that payer, and it
   waits for the unblocking: nobody can give it to the merchant.

@@ -157,7 +157,7 @@ export function releaseParts(t: Shares, amount: bigint, welsentFee: bigint, gasS
   return { toMerchant: amount - toPlatform - welsentFee - gasSurcharge, toPlatform, toTreasury: welsentFee + gasSurcharge };
 }
 
-/** The most a refund of `amount` of the terms' token may leave for the network fee; of another token — nothing. */
+/** The most a refund of `amount` of the terms' token may leave for the network fee. A refund of another token has none: its cap is 0. */
 export function refundGasCap(t: Pick<EscrowTemplate, 'maxGasPerRefund'>, amount: bigint): bigint {
   const share = (amount * BigInt(MAX_GAS_BPS)) / BPS;
   return share < t.maxGasPerRefund ? share : t.maxGasPerRefund;
@@ -255,13 +255,13 @@ export interface RefundSignature {
   certificate?: { validUntil: number; authority: P256Key; webAuthn: MandateWebAuthn } | undefined;
 }
 
-/** The contract's check of a refund signature at `now` (unix seconds), before a transaction is paid for. */
+/** The contract's check of a refund signature at `now` (unix seconds), before a transaction is paid for. `gasCap` — `refundGasCap`, 0 for another token than the terms'. */
 export function verifyRefundSignature(input: {
-  refund: RefundInput; templateHash: Hex; authority: Hex; signature: RefundSignature; origins: readonly string[]; now: number;
+  refund: RefundInput; gasCap: bigint; templateHash: Hex; authority: Hex; signature: RefundSignature; origins: readonly string[]; now: number;
 }): boolean {
   const { refund, signature, origins, now } = input;
   const digest = refundDigest(refund);
-  if (isZero(input.authority) || now > refund.validUntil) return false;
+  if (isZero(input.authority) || now > refund.validUntil || refund.gas < 0n || refund.gas > input.gasCap) return false;
   if (!signature.certificate) {
     return same(authorityHash(signature.key), input.authority) && verifyAssertion({ challenge: digest, key: signature.key, webAuthn: signature.webAuthn, origins });
   }

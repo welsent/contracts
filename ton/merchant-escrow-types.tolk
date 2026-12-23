@@ -118,6 +118,7 @@ struct Account {
     frozen: coins
     cleared: coins                   // the part of `frozen` the admins released and nobody has paid out yet
     owedTotal: coins
+    refundGas: coins                 // the network fees `RefundPayer` has taken so far
     seq: uint32                      // movements of money so far
     notices: map<uint32, coins>      // by bucket: everything that had arrived by then; both grow
     owed: map<address, coins>        // parts the receiver's own jetton wallet refused to send

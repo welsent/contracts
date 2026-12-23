@@ -340,6 +340,9 @@ fun execute(mutate state: ReceiverState, terms: Terms, mutate op: Pending, balan
     }
     account.out += paid;
     account.seq += 1;
+    if ((op.kind == KIND_REFUND) & (op.refund == null)) {
+        account.refundGas += op.gasSurcharge;
+    }
     state.account = account.toCell();
     if (!toPayer) {
         return (paid, paySplit(state, template, mutate op, paid, welsentFee));
@@ -460,6 +463,7 @@ fun checkRefundProof(escrow: address, chainId: uint32, templateHash: uint256, au
     checkSignature(signer, digest, false, chainId);
 }
 
+/// `gas` — the network fee of one refund, or of all the operator's refunds together (see `RefundPayer`).
 fun checkRefundGas(template: Template, amount: coins, gas: coins) {
     assert ((gas <= template.maxGasPerRefund) & (gas <= mulDivFloor(amount, MAX_GAS_BPS, BPS))) throw ERR_REFUND_GAS_CAP;
 }
@@ -472,7 +476,7 @@ fun stateOf(storage: ReceiverStorage, terms: Cell<Terms>): ReceiverState {
     }
     checkTerms(terms.load(), storage.escrow);
     val account: Account = {
-        out: 0, frozen: 0, cleared: 0, owedTotal: 0, seq: 0, notices: createEmptyMap(), owed: createEmptyMap(),
+        out: 0, frozen: 0, cleared: 0, owedTotal: 0, refundGas: 0, seq: 0, notices: createEmptyMap(), owed: createEmptyMap(),
     };
     return {
         terms, jettonWallet: null, merchantWallet: null, lastRefundTo: null, counter: 0, reserve: 0, account: account.toCell(), pending: null,
@@ -521,10 +525,14 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
         RefundPayer => {
             assert (msg.role == ROLE_OPERATOR) throw ERR_ROLE;
             assert (terms.refundTo != null) throw ERR_NO_BOUND_PAYER;
-            checkRefundGas(template, action.amount, action.gas);
             if (action.seq != account.seq) {
                 finish(storage, state, keep, false, msg.excessesTo, msg.queryId, REFUSED_SEQ);
                 return;
+            }
+            // A payer's wallet that refuses sends the money back without a word, and the refund can be repeated: all the
+            // fees together stay within the caps of one refund, or the payment would go to the treasury bit by bit.
+            if (action.gas != 0) {
+                checkRefundGas(template, action.amount, account.refundGas + action.gas);
             }
             var op = operation(KIND_REFUND, action.amount, msg);
             op.gasSurcharge = action.gas;
@@ -851,15 +859,15 @@ fun onBouncedMessage(in: InMessageBounced) {
 }
 
 /// out, frozen, cleared, owed, seq; whether an operation waits; the receiver's code version.
-get fun receiverState(): (int, int, int, int, int, bool, int) {
+get fun receiverState(): (int, int, int, int, int, bool, int, int) {
     val storage = ReceiverStorage.load();
     if (storage.state == null) {
-        return (0, 0, 0, 0, 0, false, storage.version);
+        return (0, 0, 0, 0, 0, false, storage.version, 0);
     }
     val state = storage.state!.load();
     val account = state.account.load();
     val waits = (state.pending != null) && (blockchain.now() < state.pending!.load().startedAt + PENDING_TTL);
-    return (account.out, account.frozen, account.cleared, account.owedTotal, account.seq, waits, storage.version);
+    return (account.out, account.frozen, account.cleared, account.owedTotal, account.seq, waits, storage.version, account.refundGas);
 }
 
 get fun jettonWallet(): address? {
