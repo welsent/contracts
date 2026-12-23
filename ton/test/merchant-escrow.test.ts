@@ -131,7 +131,7 @@ const keyHash = (key: Key) => BigInt(authorityHash(publicKey(key)));
 // ---- Terms ----
 interface TermsInput {
   version?: number; mode?: number; minter?: Address | null; merchant?: Address; authority?: bigint; treasury?: Address; welsentBps?: number;
-  platform?: Address | null; platformBps?: number; maxGas?: bigint; hold?: number; ext?: bigint; index?: bigint; refundTo?: Address | null;
+  platform?: Address | null; platformBps?: number; maxGas?: bigint; refundGas?: bigint; hold?: number; ext?: bigint; index?: bigint; refundTo?: Address | null;
 }
 const authority = passkey();
 const HOLD = 3 * DAY;
@@ -140,12 +140,12 @@ let nextIndex = 1n;
 function terms(input: TermsInput = {}): { cell: Cell; typed: TonEscrowTerms | null; input: Required<TermsInput> } {
   const full: Required<TermsInput> = {
     version: 1, mode: 0, minter: usdt, merchant, authority: keyHash(authority), treasury, welsentBps: 100, platform, platformBps: 1000,
-    maxGas: 500_000n, hold: HOLD, ext: 0n, index: nextIndex++, refundTo: null, ...input,
+    maxGas: 500_000n, refundGas: 300_000n, hold: HOLD, ext: 0n, index: nextIndex++, refundTo: null, ...input,
   };
   const typed: TonEscrowTerms = {
     template: {
       mode: full.mode as 0 | 1, minter: full.minter, merchant: full.merchant, authority: hex256(full.authority), treasury: full.treasury, welsentBps: full.welsentBps,
-      platform: full.platform, platformBps: full.platformBps, maxGasPerRelease: full.maxGas, holdPeriod: full.hold,
+      platform: full.platform, platformBps: full.platformBps, maxGasPerRelease: full.maxGas, maxGasPerRefund: full.refundGas, holdPeriod: full.hold,
     },
     index: hex256(full.index), refundTo: full.refundTo,
   };
@@ -153,7 +153,7 @@ function terms(input: TermsInput = {}): { cell: Cell; typed: TonEscrowTerms | nu
   const tail = beginCell().storeAddress(full.treasury).storeUint(full.welsentBps, 16).storeAddress(full.platform).storeUint(full.platformBps, 16)
     .storeCoins(full.maxGas).storeUint(full.hold, 32).storeUint(full.ext, 256).endCell();
   const template = beginCell().storeUint(full.version, 8).storeUint(full.mode, 8).storeAddress(full.minter).storeAddress(full.merchant)
-    .storeUint(full.authority, 256).storeRef(tail).endCell();
+    .storeUint(full.authority, 256).storeCoins(full.refundGas).storeRef(tail).endCell();
   return { cell: beginCell().storeRef(template).storeUint(full.index, 256).storeAddress(full.refundTo).endCell(), typed: null, input: full };
 }
 type Terms = ReturnType<typeof terms>;
@@ -177,7 +177,7 @@ const receiverOf = (t: Terms, from = escrow) => contractAddress(0, receiverInit(
 const cellOf = (action: TonReceiverAction | Cell) => (action instanceof Cell ? action : tonReceiverActionCell(action));
 const REASON = hex256(1n);
 const release = (seq: number, amount: bigint, welsentFee = 0n, gasSurcharge = 0n, close = false): TonReceiverAction => ({ kind: 'Release', seq, amount, welsentFee, gasSurcharge, close });
-const refundPayer = (seq: number, amount: bigint, close = false): TonReceiverAction => ({ kind: 'RefundPayer', seq, amount, close });
+const refundPayer = (seq: number, amount: bigint, gas = 0n, close = false): TonReceiverAction => ({ kind: 'RefundPayer', seq, amount, gas, close });
 const sendOther = (jettonWallet: Address | null, amount: bigint, toPayer = false, seq = 0): TonReceiverAction => ({ kind: 'SendOther', seq, jettonWallet, amount, toPayer });
 const giveNotice = (amount: bigint): TonReceiverAction => ({ kind: 'GiveNotice', amount });
 const releaseNoticed: TonReceiverAction = { kind: 'ReleaseNoticed' };
@@ -189,9 +189,9 @@ const releaseFrozen = (amount: bigint): TonReceiverAction => ({ kind: 'ReleaseFr
 const unfreeze = (amount: bigint): TonReceiverAction => ({ kind: 'Unfreeze', amount, reasonHash: REASON });
 
 interface RefundInput {
-  to: Address; amount: bigint; refundId?: bigint; validUntil?: number; close?: boolean;
+  to: Address; amount: bigint; gas?: bigint; refundId?: bigint; validUntil?: number; close?: boolean;
   signer?: Key; origin?: string; certificate?: { until?: number; issuer?: Key; origin?: string; templateHash?: bigint } | null; scheme?: number;
-  signed?: { chainId?: bigint; escrow?: Address; receiver?: Address; token?: bigint; to?: Address; amount?: bigint }; flags?: number; crossOrigin?: boolean | null;
+  signed?: { chainId?: bigint; escrow?: Address; receiver?: Address; token?: bigint; to?: Address; amount?: bigint; gas?: bigint }; flags?: number; crossOrigin?: boolean | null;
 }
 let nextRefundId = 1n;
 /** What the package says of a refund signature, asked again when the contract answers. */
@@ -201,12 +201,12 @@ function refundSigned(t: Terms, input: RefundInput, from = escrow): TonReceiverA
   const refundId = hex256(input.refundId ?? nextRefundId++);
   const refund = {
     chainId: environment === 'MAINNET' ? CHAIN_ID : 3, escrow: accountId(from), receiver: accountId(receiverOf(t, from)), token: accountId(t.input.minter), to: accountId(input.to),
-    amount: input.amount, refundId, validUntil,
+    amount: input.amount, gas: input.gas ?? 0n, refundId, validUntil,
   };
   const s = input.signed ?? {};
   const digest = refundDigest({
     ...refund, chainId: Number(s.chainId ?? CHAIN_ID), escrow: accountId(s.escrow ?? from), receiver: accountId(s.receiver ?? receiverOf(t, from)),
-    token: s.token === undefined ? refund.token : hex256(s.token), to: accountId(s.to ?? input.to), amount: s.amount ?? input.amount,
+    token: s.token === undefined ? refund.token : hex256(s.token), to: accountId(s.to ?? input.to), amount: s.amount ?? input.amount, gas: s.gas ?? refund.gas,
   });
   const signer = input.signer ?? authority;
   const signature: RefundSignature = { key: publicKey(signer), webAuthn: assertion(signer, digest, input.origin ?? WINDOW, input.flags, input.crossOrigin) };
@@ -218,7 +218,7 @@ function refundSigned(t: Terms, input: RefundInput, from = escrow): TonReceiverA
     });
     signature.certificate = { validUntil: until, authority: publicKey(issuer), webAuthn: assertion(issuer, certificate, origin) };
   }
-  const action: TonReceiverAction = { kind: 'RefundSigned', to: input.to, amount: input.amount, refundId, validUntil, signature, close: input.close ?? false };
+  const action: TonReceiverAction = { kind: 'RefundSigned', to: input.to, amount: input.amount, gas: refund.gas, refundId, validUntil, signature, close: input.close ?? false };
   if (input.scheme === undefined) {
     const origins = environment === 'MAINNET' ? [WINDOW] : ['https://sign.welsent.dev', 'http://localhost:5190'];
     opinions.set(action, () => verifyRefundSignature({ refund, templateHash, authority: hex256(t.input.authority), signature, origins, now: chain.now! }));
@@ -376,7 +376,7 @@ section('address and terms');
   eq('the getter gives the address computed off chain', await getterAddress(base), receiverOf(base).toString());
   const changes: TermsInput[] = [
     { mode: 1 }, { minter: other }, { minter: null }, { merchant: buyer }, { authority: 1n }, { treasury: buyer }, { welsentBps: 99 }, { platform: buyer },
-    { platformBps: 999 }, { platform: null, platformBps: 0 }, { maxGas: 1n }, { hold: HOLD + 1 }, { index: 6n }, { mode: 1, refundTo: buyer }, { mode: 1, refundTo: payer.address },
+    { platformBps: 999 }, { platform: null, platformBps: 0 }, { maxGas: 1n }, { refundGas: 1n }, { hold: HOLD + 1 }, { index: 6n }, { mode: 1, refundTo: buyer }, { mode: 1, refundTo: payer.address },
   ];
   const changed = await Promise.all(changes.map((change) => getterAddress(terms({ index: 5n, ...change }))));
   eq('every field changes it', new Set([receiverOf(base).toString(), ...changed]).size, changes.length + 1);
@@ -551,6 +551,37 @@ section('refunds');
   eq('the rest is released as usual', await byOperator(bound, release(2, 5n * M)), '0');
   await got();
 
+  // The network fee of a refund comes out of it.
+  const less = await funded({ mode: 1, refundTo: buyer }, 21n * M);
+  eq('above the cap of the terms', await byOperator(less, refundPayer(0, 10n * M, 300_001n)), 'receiver 623');
+  eq('above 20%', await byOperator(less, refundPayer(0, M, 200_001n)), 'receiver 623');
+  await paid('nothing moved', '');
+  eq('at the cap', await byOperator(less, refundPayer(0, 10n * M, 300_000n)), '0');
+  await paid('to the payer less the fee, the fee to the treasury', 'treasury 300000, buyer 9700000');
+  eq('at 20%', await byOperator(less, refundPayer(1, M, 200_000n)), '0');
+  await paid('split', 'treasury 200000, buyer 800000');
+  eq('a signed one', await byOperator(less, refundSigned(less, { to: buyer, amount: 5n * M, gas: 300_000n })), '0');
+  await paid('split', 'treasury 300000, buyer 4700000');
+  ok('the books count the whole', (await state(less)).out === 16n * M);
+  eq('notice', await byAnyone(less, giveNotice(5n * M)), '0');
+  later(HOLD + 2 * HOUR);
+  eq('a due notice', await byAnyone(less, releaseNoticed), '0');
+  await paid('gives the payer everything', 'buyer 5000000');
+  // Too little TON for the two transfers is refused at the start; whatever is taken pays both.
+  const cheap = await funded({ mode: 1, refundTo: buyer }, 100n * M);
+  await byAnyone(cheap, prepareWallet);
+  let refusedLow = 0; let paidBoth = 0; let half = 0; let count = 0;
+  for (let value = toNano('0.36'); value <= toNano('0.48'); value += toNano('0.01')) {
+    const code = await byOperator(cheap, refundPayer(count, 5n * M, 300_000n), { value });
+    const moved = gave(await got());
+    if (code === 'receiver 608' && moved === '') refusedLow += 1; else if (code === '0' && moved === 'treasury 300000, buyer 4700000') { paidBoth += 1; count += 1; } else half += 1;
+  }
+  ok(`the call's TON: ${refusedLow} refused, ${paidBoth} paid both, ${half} otherwise`, refusedLow > 0 && paidBoth > 0 && half === 0);
+  const none = await funded({ mode: 1, refundTo: buyer, refundGas: 0n }, M);
+  eq('terms without a network fee', await byOperator(none, refundPayer(0, M, 1n)), 'receiver 623');
+  eq('refund whole', await byOperator(none, refundPayer(0, M)), '0');
+  await got();
+
   const t = await funded({}, 100n * M);
   eq('no bound payer', await byOperator(t, refundPayer(0, M)), 'receiver 611');
   const good = refundSigned(t, { to: buyer, amount: 3n * M });
@@ -575,6 +606,10 @@ section('refunds');
     ['another token', { to: buyer, amount: M, signed: { token: idOf(other) } }, 'receiver 523'],
     ['another address', { to: buyer, amount: M, signed: { to: payer.address } }, 'receiver 523'],
     ['another amount', { to: buyer, amount: M, signed: { amount: M - 1n } }, 'receiver 523'],
+    ['another network fee', { to: buyer, amount: M, gas: 200_000n, signed: { gas: 199_999n } }, 'receiver 523'],
+    ['no network fee instead of the signed one', { to: buyer, amount: M, signed: { gas: 1n } }, 'receiver 523'],
+    ['a signed network fee above 20%', { to: buyer, amount: M, gas: 200_001n }, 'receiver 623'],
+    ['a signed network fee above the cap of the terms', { to: buyer, amount: 10n * M, gas: 300_001n }, 'receiver 623'],
     ['expired', { to: buyer, amount: M, validUntil: chain.now! - 1 }, 'receiver 613'],
     ['valid for more than 30 days', { to: buyer, amount: M, validUntil: chain.now! + 30 * DAY + 1 }, 'receiver 614'],
     ['signed on another site', { to: buyer, amount: M, origin: 'https://sign.welsent.com.evil.io' }, 'receiver 618'],
@@ -713,7 +748,7 @@ section('proofs in flight');
 
   // A proof that does not come back.
   const lost = await prepared(50n * M);
-  const signedRefund = refundSigned(lost, { to: buyer, amount: 20n * M });
+  const signedRefund = refundSigned(lost, { to: buyer, amount: 20n * M, gas: 300_000n });
   const gone = await steps(operator, 0x57e1e101, lost, signedRefund);
   await run(gone, proofSent(lost));
   later(10 * MINUTE - 1);
@@ -728,7 +763,19 @@ section('proofs in flight');
   await paid('once', 'merchant 45000000, platform 5000000');
   await mint(usdt, receiverOf(lost), 20n * M);
   eq('the dropped refund was not used up', await byOperator(lost, signedRefund), '0');
-  await paid('paid', 'buyer 20000000');
+  await paid('paid, its network fee once', 'treasury 300000, buyer 19700000');
+
+  // A freeze between the proof and the payment.
+  const late = await prepared(50n * M);
+  const stoppedRefund = refundSigned(late, { to: buyer, amount: 50n * M, gas: 300_000n });
+  const waiting = await steps(operator, 0x57e1e101, late, stoppedRefund);
+  await run(waiting, proofSent(late));
+  await run(flight(stranger.address, escrow, await adminsBody(late, freeze(10n * M), [admin])));
+  eq('a freeze meanwhile stops a refund', outcome(await run(waiting), receiverOf(late)), '632');
+  await paid('no network fee either', '');
+  await byAdmins(late, unfreeze(10n * M));
+  eq('the same signature works after it', await byOperator(late, stoppedRefund), '0');
+  await paid('paid', 'treasury 300000, buyer 49700000');
 }
 
 // ======================================================================================================================
@@ -809,8 +856,14 @@ section('refused transfers');
 
   const blockedPayer = outBlocked[1]!;
   const bound = await funded({ minter: blocking, mode: 1, refundTo: blockedPayer }, 10n * M);
-  eq('a refund the own wallet refuses', await byOperator(bound, refundPayer(0, 10n * M)), '0');
-  eq('stays owed to the payer', await owedTo(bound, blockedPayer), 10n * M);
+  eq('a refund the own wallet refuses', await byOperator(bound, refundPayer(0, 10n * M, 300_000n)), '0');
+  eq('stays owed to the payer', await owedTo(bound, blockedPayer), 9_700_000n);
+  eq('the network fee is not', await owedTo(bound, treasury), 0n);
+  const poor = await funded({ minter: blocking, mode: 1, refundTo: buyer, treasury: blockedPayer }, 10n * M);
+  await got(blocking);
+  eq('a refund with a treasury that cannot be paid', await byOperator(poor, refundPayer(0, 10n * M, 300_000n)), '0');
+  await paid('the payer has theirs', 'buyer 9700000', blocking);
+  eq('the network fee is owed', await owedTo(poor, blockedPayer), 300_000n);
 
   // The merchant's wallet refuses: the part comes back without a word. No shares are charged, however often it is tried.
   const refusing = await funded({ minter: blocking, merchant: inBlocked }, 100n * M);
@@ -849,7 +902,7 @@ section('refused transfers');
   eq('and the merchant', await jettons(blocking, inBlocked), 90n * M);
   eq('nothing is left', await jettons(blocking, receiverOf(refusing)), 0n);
   eq('the payer too', await byAnyone(bound, payOwed(blockedPayer)), '0');
-  eq('in full', await jettons(blocking, blockedPayer), 10n * M);
+  eq('all that was owed', await jettons(blocking, blockedPayer), 9_700_000n);
   ok('time goes on', chain.now! > now);
 }
 
@@ -928,6 +981,13 @@ section('invoices in TON');
   await payer.send({ to: receiverOf(once), value: toNano('1'), bounce: false });
   result = await ton(buyer, () => byOperator(once, refundPayer(1, toNano('0.999'))));
   eq('a later payment goes back, the count kept', result.code, '0'); ok('paid', near(result.got, '0.999'));
+  const less = terms({ minter: null, mode: 1, refundTo: buyer, refundGas: toNano('0.1') });
+  await payer.send({ to: receiverOf(less), value: toNano('1'), bounce: false });
+  eq('a network fee above the cap', await byOperator(less, refundPayer(0, toNano('0.999'), toNano('0.1') + 1n)), 'receiver 623');
+  const treasuryHad = await tonOf(treasury);
+  result = await ton(buyer, () => byOperator(less, refundPayer(0, toNano('0.999'), toNano('0.1'))));
+  eq('a refund in TON', result.code, '0'); ok('less its network fee', near(result.got, '0.899'));
+  ok('which the treasury has', near(await tonOf(treasury) - treasuryHad, '0.1'));
   const froze = terms({ minter: null });
   await payer.send({ to: receiverOf(froze), value: toNano('1'), bounce: false });
   await byAdmins(froze, freeze(toNano('0.005')));
@@ -1211,7 +1271,7 @@ section('random sequences');
     const bound = random(3) === 0;
     const jetton = random(2) === 0 ? usdt : alwaysBlocking;
     const shop = jetton.equals(alwaysBlocking) ? outBlocked[0]! : platform; // the platform, owed its parts under the blocking jetton
-    const t = terms({ minter: jetton, platform: shop, welsentBps: random(201), platformBps: 1 + random(5000), maxGas: 10_000n, ...(bound ? { mode: 1, refundTo: buyer } : {}) });
+    const t = terms({ minter: jetton, platform: shop, welsentBps: random(201), platformBps: 1 + random(5000), maxGas: 10_000n, refundGas: BigInt(random(2_000_000)), ...(bound ? { mode: 1, refundTo: buyer } : {}) });
     const to = receiverOf(t);
     const bps = BigInt(t.input.welsentBps);
     let arrived = 0n; let out = 0n; let frozen = 0n; let cleared = 0n; let seq = 0;
@@ -1235,10 +1295,11 @@ section('random sequences');
         expected = amount === 0n ? '632' : amount > free ? '634' : '0';
         if (expected === '0') { out += amount; seq += 1; split(amount, fee); }
       } else if (kind === 3) {
-        const amount = part(free);
-        name = 'refund'; code = await byOperator(t, refundSigned(t, { to: buyer, amount }));
-        expected = amount === 0n ? '632' : amount > free ? '634' : '0';
-        if (expected === '0') { out += amount; seq += 1; want.buyer += amount; }
+        const amount = part(free); const most = amount / 5n < t.input.refundGas ? amount / 5n : t.input.refundGas;
+        const gas = random(6) === 0 ? most + 1n : random(2) === 0 ? most : 0n;
+        name = 'refund'; code = await byOperator(t, refundSigned(t, { to: buyer, amount, gas }));
+        expected = gas > most ? 'receiver 623' : amount === 0n ? '632' : amount > free ? '634' : '0';
+        if (expected === '0') { out += amount; seq += 1; want.buyer += amount - gas; want.treasury += gas; }
       } else if (kind <= 5) {
         const amount = random(3) === 0 ? part(free) : free;
         name = 'notice'; code = await byAnyone(t, giveNotice(amount));
@@ -1305,7 +1366,7 @@ section('messages in any order');
   let bad = 0;
   for (let run = 0; run < RUNS; run += 1) {
     const bound = rnd(3) === 0;
-    const t = terms({ minter: usdt, welsentBps: rnd(201), platformBps: 1 + rnd(5000), maxGas: 1_000_000n, ...(bound ? { mode: 1, refundTo: buyer } : {}) });
+    const t = terms({ minter: usdt, welsentBps: rnd(201), platformBps: 1 + rnd(5000), maxGas: 1_000_000n, refundGas: 700_000n, ...(bound ? { mode: 1, refundTo: buyer } : {}) });
     const to = receiverOf(t); const own = await walletOf(usdt, to); const answering = await walletOf(usdt, merchant);
     const tag = (o: object) => ({ run, ...o });
     const fail = (why: string, o: object = {}) => { bad += 1; console.log('BAD', why, JSON.stringify(tag(o), (_, v) => (typeof v === 'bigint' ? v.toString() : v))); };
@@ -1361,7 +1422,7 @@ section('messages in any order');
         const cleared = before!.frozen > after.frozen; const outDelta = after.out - before!.out; const total = cleared ? before!.frozen - after.frozen : legs.merchant ? outDelta : paid;
         if (legs.merchant) { if (Object.keys(legs).length !== 1) fail('shares together with the merchant', legs); if (open) fail('two open releases', { ...open }); open = total > legs.merchant ? { total, merchant: legs.merchant } : null; }
         if (after.seq !== before!.seq + 1) fail('seq', { before: before!.seq, after: after.seq });
-        if (legs.buyer) { if (Object.keys(legs).length !== 1) fail('refund with shares', legs); } else {
+        if (legs.buyer) { if (legs.merchant || legs.platform) fail('refund with shares', legs); const most = paid / 5n < 700_000n ? paid / 5n : 700_000n; if ((legs.treasury ?? 0n) > (pendingNoticed.has(waitingId) ? 0n : most)) fail('network fee of a refund', { ...legs, most }); if (legs.treasury) stats.refundGas = (stats.refundGas ?? 0) + 1; } else {
           const share = total * BigInt(t.input.platformBps) / 10000n; const cap = total * BigInt(t.input.welsentBps) / 10000n;
           if (total - legs.merchant! - share > cap + (total / 5n < 1_000_000n ? total / 5n : 1_000_000n)) fail('E3 treasury', { ...legs, cap, total });
         }
@@ -1395,14 +1456,14 @@ section('messages in any order');
       const k = rnd(15);
       if (k <= 1) { const a = BigInt(1 + rnd(50_000_000)); await mint(usdt, to, a); arrivals.push({ at: chain.now!, amount: a }); }
       else if (k <= 3) { const a = rnd(3) ? (free > 0n ? free : 1n) : part(free); const b = call(0x57e1e101, release(seq, a, a * BigInt(t.input.welsentBps) / 10000n, a / 5n < 1_000_000n ? a / 5n : 1_000_000n, rnd(5) === 0)); for (let i = 0; i <= rnd(3); i += 1) push(operator.address, b); }
-      else if (k === 4) { const a = part(free); const c = refundSigned(t, { to: buyer, amount: a, validUntil: chain.now! + HOUR * 5 }); sentRefunds.push({ action: c, amount: a }); push(operator.address, call(0x57e1e101, c)); if (rnd(2)) push(operator.address, call(0x57e1e101, c)); }
+      else if (k === 4) { const a = part(free); const c = refundSigned(t, { to: buyer, amount: a, gas: rnd(2) ? (a / 5n < 700_000n ? a / 5n : 700_000n) : 0n, validUntil: chain.now! + HOUR * 5 }); sentRefunds.push({ action: c, amount: a }); push(operator.address, call(0x57e1e101, c)); if (rnd(2)) push(operator.address, call(0x57e1e101, c)); }
       else if (k === 5 && sentRefunds.length) push(operator.address, call(0x57e1e101, sentRefunds[rnd(sentRefunds.length)]!.action));
       else if (k <= 7) push(stranger.address, call(0x57e1e102, giveNotice(rnd(2) ? (free > 0n ? free : 1n) : part(free))));
       else if (k <= 9) push(payer.address, call(0x57e1e102, releaseNoticed));
       else if (k === 10) { const a = rnd(6) ? part(free / 3n) : part(free - 1n); const act = freeze(a); push(stranger.address, await adminsBody(t, act, [admin])); }
       else if (k === 11) { const s = await state(t); if (s.frozen > s.cleared) { const act = releaseFrozen((s.frozen - s.cleared + 1n) / 2n); push(stranger.address, await adminsBody(t, act, [admin])); } push(stranger.address, call(0x57e1e102, releaseCleared(part((await state(t)).cleared)))); }
       else if (k === 12) later([rnd(1200), rnd(1200), rnd(3 * DAY), HOLD + HOUR][rnd(4)]!);
-      else if (k === 13) push(operator.address, call(0x57e1e101, bound ? refundPayer(seq, part(free)) : sendOther(own, M, false, seq)));
+      else if (k === 13) push(operator.address, call(0x57e1e101, bound ? ((a) => refundPayer(seq, a, a / 5n < 700_000n ? a / 5n : 700_000n))(part(free)) : sendOther(own, M, false, seq)));
       else push(stranger.address, tonEscrowMessages.upgradeReceiver(t.typed!));
       if (rnd(2)) {
         // Answers about other transfers from the merchant's wallet, and any from a stranger.

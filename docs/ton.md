@@ -493,6 +493,9 @@ the merchant was paid.
 - A platform's, treasury's or refund's part the own jetton wallet refuses is `owed` to its recipient (`PayOwed`, anyone). A part the recipient's wallet
   refuses returns to the balance and is free again.
 - Terms without a minter are in TON: no proof, paid at once.
+- A refund's `gas` — its network fee, part of `amount` — goes to the treasury, the rest to the payer: at most
+  `maxGasPerRefund` of the terms and 20% of the amount (623). It leaves together with the refund, after the proof: a refund
+  that is refused or dropped costs nothing. A notice released to a bound payer has none: its caller paid the network.
 
 The result is `Finished { queryId, code, seq }` to the caller: 0 — done; 630 busy, 631 another `seq`, 632 the amount, 633 no
 due notice, 634 the balance is smaller or the wallet refused, 635 an earlier notice covers as much.
@@ -510,7 +513,7 @@ at most as many notices as hours in `holdPeriod`, and each needs new money.
 ### 5a.4 Signatures
 
 A merchant's refund and a server key's certificate sign the digests of `WelsentEscrow` over TON values: the account id for an
-address, 0 for TON, the cell hash of `Template`. A used refund is kept until it expires (30 days at most). Admin signatures
+address, 0 for TON, the cell hash of `Template` (with `maxGasPerRefund` in its first cell, before the tail). A used refund is kept until it expires (30 days at most). Admin signatures
 are as in section 4, with domain `0x57e1ad21`, over one nonce for all `threshold` admins. A list names no `x` twice: a
 signature is checked by `x` and the parity of `y`.
 
@@ -526,6 +529,8 @@ shortest hold, 1 minute for a notice's bucket, 1 hour for the 8 days.
 
 - Anyone can keep a receiver busy for the seconds of one proof at about 0.02 TON a time, or of a refused one (a notice of
   more than there is) at about 0.004; the operator repeats its call.
+- If the payer's own wallet refuses a refund, the money returns here without a word, but its network fee has left:
+  repeat it with `gas` 0.
 - While the issuer blocks the merchant's wallet, every attempt to release keeps the receiver busy for 10 minutes.
 - If the issuer blocks the receiver's transfers to a bound payer, a notice makes the money `owed` to that payer, and it
   waits for the unblocking: nobody can give it to the merchant.

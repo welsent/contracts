@@ -25,6 +25,7 @@ const ERR_UNKNOWN_SCHEME = 619
 const ERR_OTHER_ASSET = 620            // SendOther names the terms' own asset, or the own jetton wallet is not known yet
 const ERR_NOT_FROZEN = 621
 const ERR_INVALID_AMOUNT = 622
+const ERR_REFUND_GAS_CAP = 623
 // Not exceptions: the code of `Finished`, with the rest of the call's value.
 const REFUSED_BUSY = 630               // another operation waits for its proof
 const REFUSED_SEQ = 631
@@ -92,6 +93,7 @@ struct Template {
     minter: address?                 // the jetton's minter; null — TON
     merchant: address
     authority: uint256               // who signs refunds: keccak256(abi.encode(uint8 scheme, bytes key)); 0 — nobody
+    maxGasPerRefund: coins           // cap of the network fee kept from one refund (no room for it in the tail)
     tail: Cell<TemplateTail>
 }
 
@@ -129,7 +131,7 @@ struct Pending {
     stage: uint2                     // 0 — the proof, 1 — the minter, 2 — the merchant's wallet
     amount: coins
     welsentFee: coins                // in stage 2 — the platform's part, not sent yet
-    gasSurcharge: coins              // in stage 2 — the treasury's part, not sent yet
+    gasSurcharge: coins              // of a refund — its network fee; in stage 2 — the treasury's part, not sent yet
     budget: coins                    // the caller's TON kept for the transfers
     queryId: uint64
     excessesTo: address
@@ -167,17 +169,19 @@ struct (0x57e1e301) Release {
     close: bool
 }
 
-/// The operator: back to the payer bound in the terms.
+/// The operator: `amount` less `gas` back to the payer bound in the terms, `gas` — the network fee — to the treasury.
 struct (0x57e1e302) RefundPayer {
     seq: uint32
     amount: coins
+    gas: coins
     close: bool
 }
 
-/// The operator: to the address and for the amount the merchant's key signed.
+/// The operator: to the address, for the amount and less the network fee the merchant's key signed.
 struct (0x57e1e303) RefundSigned {
     to: address
     amount: coins
+    gas: coins
     refundId: uint256
     validUntil: uint32
     close: bool

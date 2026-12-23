@@ -32,6 +32,8 @@ export interface TonEscrowTemplate {
   platform: Address | null;
   platformBps: number;
   maxGasPerRelease: bigint;
+  /** Cap of the network fee kept from one refund. */
+  maxGasPerRefund: bigint;
   holdPeriod: number;
 }
 
@@ -50,7 +52,7 @@ export const accountId = (account: Address | null): Hex => (account ? toHex(acco
 export function tonTemplateCell(t: TonEscrowTemplate): Cell {
   const tail = beginCell().storeAddress(t.treasury).storeUint(t.welsentBps, 16).storeAddress(t.platform).storeUint(t.platformBps, 16)
     .storeCoins(t.maxGasPerRelease).storeUint(t.holdPeriod, 32).storeUint(0, 256);
-  return beginCell().storeUint(1, 8).storeUint(t.mode, 8).storeAddress(t.minter).storeAddress(t.merchant).storeUint(BigInt(t.authority), 256).storeRef(tail).endCell();
+  return beginCell().storeUint(1, 8).storeUint(t.mode, 8).storeAddress(t.minter).storeAddress(t.merchant).storeUint(BigInt(t.authority), 256).storeCoins(t.maxGasPerRefund).storeRef(tail).endCell();
 }
 
 export const tonTemplateHash = (t: TonEscrowTemplate): Hex => hashOf(tonTemplateCell(t));
@@ -90,8 +92,9 @@ export function tonReceiverAddress(deployment: TonEscrowDeployment, terms: TonEs
 
 export type TonReceiverAction =
   | { kind: 'Release'; seq: number; amount: bigint; welsentFee: bigint; gasSurcharge: bigint; close?: boolean }
-  | { kind: 'RefundPayer'; seq: number; amount: bigint; close?: boolean }
-  | { kind: 'RefundSigned'; to: Address; amount: bigint; refundId: Hex; validUntil: number; signature: RefundSignature; close?: boolean }
+  /** `gas` of a refund: its network fee, out of `amount`, to the treasury (`refundGasCap`). */
+  | { kind: 'RefundPayer'; seq: number; amount: bigint; gas: bigint; close?: boolean }
+  | { kind: 'RefundSigned'; to: Address; amount: bigint; gas: bigint; refundId: Hex; validUntil: number; signature: RefundSignature; close?: boolean }
   /** TON (null) or another jetton sent by mistake: to the merchant or the bound payer. */
   | { kind: 'SendOther'; seq: number; jettonWallet: Address | null; amount: bigint; toPayer: boolean }
   | { kind: 'GiveNotice'; amount: bigint }
@@ -125,9 +128,9 @@ export function tonReceiverActionCell(action: TonReceiverAction): Cell {
     case 'Release':
       return cell.storeUint(action.seq, 32).storeCoins(action.amount).storeCoins(action.welsentFee).storeCoins(action.gasSurcharge).storeBit(action.close ?? false).endCell();
     case 'RefundPayer':
-      return cell.storeUint(action.seq, 32).storeCoins(action.amount).storeBit(action.close ?? false).endCell();
+      return cell.storeUint(action.seq, 32).storeCoins(action.amount).storeCoins(action.gas).storeBit(action.close ?? false).endCell();
     case 'RefundSigned':
-      return cell.storeAddress(action.to).storeCoins(action.amount).storeUint(BigInt(action.refundId), 256).storeUint(action.validUntil, 32)
+      return cell.storeAddress(action.to).storeCoins(action.amount).storeCoins(action.gas).storeUint(BigInt(action.refundId), 256).storeUint(action.validUntil, 32)
         .storeBit(action.close ?? false).storeRef(refundProofCell(action.signature)).endCell();
     case 'SendOther':
       return cell.storeUint(action.seq, 32).storeAddress(action.jettonWallet).storeCoins(action.amount).storeBit(action.toPayer).endCell();
@@ -264,7 +267,7 @@ export const TON_MERCHANT_ESCROW_ERRORS: Record<number, string> = {
   600: 'ONLY_ESCROW', 601: 'WRONG_TERMS', 602: 'INVALID_TERMS', 603: 'INVALID_SHARES', 604: 'INVALID_HOLD', 605: 'INVALID_REFUND_ADDRESS',
   606: 'NOT_THIS_ROLE', 607: 'OLD_RECEIVER_CODE', 608: 'CALL_VALUE_TOO_LOW', 609: 'FEE_ABOVE_CAP', 610: 'GAS_SURCHARGE_ABOVE_CAP', 611: 'NO_BOUND_PAYER',
   612: 'NOT_THE_AUTHORITY', 613: 'REFUND_EXPIRED', 614: 'REFUND_VALID_TOO_LONG', 615: 'REFUND_ALREADY_USED', 616: 'CERTIFICATE_EXPIRED',
-  617: 'CERTIFICATE_TOO_LONG', 618: 'NOT_FROM_SIGNING_WINDOW', 619: 'UNKNOWN_SCHEME', 620: 'OWN_ASSET', 621: 'MORE_THAN_FROZEN', 622: 'INVALID_AMOUNT',
+  617: 'CERTIFICATE_TOO_LONG', 618: 'NOT_FROM_SIGNING_WINDOW', 619: 'UNKNOWN_SCHEME', 620: 'OWN_ASSET', 621: 'MORE_THAN_FROZEN', 622: 'INVALID_AMOUNT', 623: 'REFUND_GAS_ABOVE_CAP',
   630: 'BUSY', 631: 'UNEXPECTED_SEQUENCE', 632: 'MORE_THAN_AVAILABLE', 633: 'NOTICE_NOT_DUE', 634: 'BALANCE_TOO_SMALL', 635: 'NOTHING_NEW_TO_NOTICE',
   640: 'ONLY_OPERATOR', 641: 'ONLY_OWNER', 642: 'ONLY_OWNER_OR_OPERATOR', 643: 'NOTHING_PENDING', 644: 'CHANGE_NOT_DUE', 645: 'CHANGE_EXPIRED',
   646: 'ONLY_PENDING_OWNER', 647: 'UPGRADE_PENDING', 648: 'UPGRADE_MISMATCH',

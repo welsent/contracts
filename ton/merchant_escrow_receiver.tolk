@@ -39,7 +39,7 @@ const MAX_REFUND_VALIDITY = 2592000          // 30 days: used signatures are rem
 const MAX_CERTIFICATE = 31536000             // 365 days
 const SCHEME_P256 = 1
 
-const REFUND_TYPE = 0x3abad3cb4fe8dfdb8099eaf74e61ed78506ead016ea13434bcac28c5c04ea1c5       // keccak256("Welsent.EscrowRefund.v1")
+const REFUND_TYPE = 0x650490abb5750a93ec691be6355210a4335839bfe63b93eae783f0190dab7690       // keccak256("Welsent.EscrowRefund.v2")
 const CERTIFICATE_TYPE = 0x0b8ccb731ecc03bf28201b0cd1f5ca50f4f36a0ae0eb7660bcc2e6928f41ee05    // keccak256("Welsent.EscrowDelegate.v1")
 
 // Pending.kind
@@ -105,8 +105,8 @@ fun keccak2(a: slice, b: slice): uint256
     asm "2 PUSHINT" "HASHEXT_KECCAK256";
 
 @pure
-fun keccak3(a: slice, b: slice, c: slice): uint256
-    asm "3 PUSHINT" "HASHEXT_KECCAK256";
+fun keccak4(a: slice, b: slice, c: slice, d: slice): uint256
+    asm "4 PUSHINT" "HASHEXT_KECCAK256";
 
 fun ReceiverStorage.load() {
     return ReceiverStorage.fromCell(contract.getData());
@@ -353,7 +353,9 @@ fun execute(mutate state: ReceiverState, terms: Terms, mutate op: Pending, balan
         }
     }
     state.lastRefundTo = to;
-    payPart(state, LEG_REFUND, to!, paid, op.excessesTo);
+    // The network fee; 0 for a notice: whoever released by it paid the network.
+    payPart(state, LEG_REFUND, to!, paid - op.gasSurcharge, op.excessesTo);
+    payPart(state, LEG_TREASURY, template.tail.load().treasury, op.gasSurcharge, op.excessesTo);
     return (paid, 0);
 }
 
@@ -458,6 +460,10 @@ fun checkRefundProof(escrow: address, chainId: uint32, templateHash: uint256, au
     checkSignature(signer, digest, false, chainId);
 }
 
+fun checkRefundGas(template: Template, amount: coins, gas: coins) {
+    assert ((gas <= template.maxGasPerRefund) & (gas <= mulDivFloor(amount, MAX_GAS_BPS, BPS))) throw ERR_REFUND_GAS_CAP;
+}
+
 /// The terms are this receiver's; a first call checks and stores them.
 fun stateOf(storage: ReceiverStorage, terms: Cell<Terms>): ReceiverState {
     assert (terms.hash() == storage.termsHash) throw ERR_WRONG_TERMS;
@@ -515,11 +521,13 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
         RefundPayer => {
             assert (msg.role == ROLE_OPERATOR) throw ERR_ROLE;
             assert (terms.refundTo != null) throw ERR_NO_BOUND_PAYER;
+            checkRefundGas(template, action.amount, action.gas);
             if (action.seq != account.seq) {
                 finish(storage, state, keep, false, msg.excessesTo, msg.queryId, REFUSED_SEQ);
                 return;
             }
             var op = operation(KIND_REFUND, action.amount, msg);
+            op.gasSurcharge = action.gas;
             op.close = action.close;
             start(storage, state, terms, op, messageValue, payers);
         }
@@ -529,11 +537,13 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
                 && ((terms.refundTo == null) || (action.to == terms.refundTo!))) throw ERR_INVALID_REFUND_ADDRESS;
             assert (blockchain.now() <= action.validUntil) throw ERR_REFUND_EXPIRED;
             assert (action.validUntil <= blockchain.now() + MAX_REFUND_VALIDITY) throw ERR_REFUND_TOO_LONG;
-            val digest = keccak3(
+            checkRefundGas(template, action.amount, action.gas);
+            val digest = keccak4(
                 beginCell().storeUint(REFUND_TYPE, 256).storeUint(msg.chainId, 256).storeUint(accountId(storage.escrow), 256).endCell().beginParse(),
                 beginCell().storeUint(accountId(contract.getAddress()), 256)
                     .storeUint(template.minter == null ? 0 : accountId(template.minter!), 256).storeUint(accountId(action.to), 256).endCell().beginParse(),
-                beginCell().storeUint(action.amount, 256).storeUint(action.refundId, 256).storeUint(action.validUntil, 256).endCell().beginParse()
+                beginCell().storeUint(action.amount, 256).storeUint(action.gas, 256).endCell().beginParse(),
+                beginCell().storeUint(action.refundId, 256).storeUint(action.validUntil, 256).endCell().beginParse()
             );
             // Expired signatures cannot run again: forget a few of them.
             var forgotten = 0;
@@ -551,6 +561,7 @@ fun onCall(sender: address, messageValue: coins, msg: ReceiverCall) {
             assert (!state.usedRefunds.exists(usedKey)) throw ERR_REFUND_USED;
             checkRefundProof(storage.escrow, msg.chainId, terms.template.hash(), template.authority, digest, action.proof.load());
             var op = operation(KIND_REFUND, action.amount, msg);
+            op.gasSurcharge = action.gas;
             op.close = action.close;
             op.refund = PendingRefund { to: action.to, usedKey }.toCell();
             start(storage, state, terms, op, messageValue, payers);
