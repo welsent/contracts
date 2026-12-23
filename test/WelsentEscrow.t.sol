@@ -141,7 +141,7 @@ abstract contract EscrowFixture is Test {
     function template() internal view returns (Template memory) {
         return Template({
             version: 1, mode: 0, token: address(usd), merchant: merchant, authority: authorityOf(merchantKey), treasury: treasury,
-            welsentBps: 100, platform: platform, platformBps: 250, maxGasPerRelease: 5e6, holdPeriod: 7 days, ext: 0
+            welsentBps: 100, platform: platform, platformBps: 250, maxGasPerRelease: 5e6, maxGasPerRefund: 3e6, holdPeriod: 7 days, ext: 0
         });
     }
 
@@ -224,8 +224,8 @@ contract WelsentEscrowTest is EscrowFixture {
         assertEq(receiver, vm.computeCreate2Address(salt, keccak256(clone), address(escrow)));
         assertEq(WelsentEscrowReceiver(payable(receiver)).escrow(), address(escrow));
 
-        address[11] memory seen;
-        for (uint256 i = 0; i < 11; i++) {
+        address[12] memory seen;
+        for (uint256 i = 0; i < 12; i++) {
             Terms memory t = bound();
             if (i == 1) t.template.token = address(other);
             if (i == 2) t.template.merchant = anyone;
@@ -237,6 +237,7 @@ contract WelsentEscrowTest is EscrowFixture {
             if (i == 8) t.template.maxGasPerRelease++;
             if (i == 9) t.template.holdPeriod--;
             if (i == 10) t.index = bytes32(uint256(2));
+            if (i == 11) t.template.maxGasPerRefund++;
             seen[i] = escrow.receiverOf(t);
             for (uint256 j = 0; j < i; j++) assertTrue(seen[j] != seen[i]);
         }
@@ -631,13 +632,13 @@ contract WelsentEscrowTest is EscrowFixture {
         address receiver = fund(terms, 100e6);
         other.mint(receiver, 3e6);
         vm.expectRevert(WelsentEscrow.OnlyOperator.selector);
-        escrow.refundPayer(terms, address(usd), 40e6, 0);
+        escrow.refundPayer(terms, address(usd), 40e6, 0, 0);
         vm.startPrank(operator);
-        escrow.refundPayer(terms, address(usd), 40e6, 0);
+        escrow.refundPayer(terms, address(usd), 40e6, 0, 0);
         vm.expectRevert(abi.encodeWithSelector(WelsentEscrow.UnexpectedSequence.selector, 1));
-        escrow.refundPayer(terms, address(usd), 40e6, 0);
+        escrow.refundPayer(terms, address(usd), 40e6, 0, 0);
         vm.expectRevert(abi.encodeWithSelector(WelsentEscrow.InvalidAmount.selector, 60e6));
-        escrow.refundPayer(terms, address(usd), 60e6 + 1, 1);
+        escrow.refundPayer(terms, address(usd), 60e6 + 1, 0, 1);
         vm.stopPrank();
         uint256 bucket = escrow.giveNotice(terms, address(usd));
         escrow.giveNotice(terms, address(other));
@@ -654,7 +655,7 @@ contract WelsentEscrowTest is EscrowFixture {
         fund(terms, 100e6);
         vm.prank(operator);
         vm.expectRevert(WelsentEscrow.NoBoundPayer.selector);
-        escrow.refundPayer(terms, address(usd), 1, 0);
+        escrow.refundPayer(terms, address(usd), 1, 0, 0);
     }
 
     // ── Freeze ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -671,7 +672,7 @@ contract WelsentEscrowTest is EscrowFixture {
         vm.expectRevert(abi.encodeWithSelector(WelsentEscrow.InvalidAmount.selector, 40e6));
         escrow.release(terms, address(usd), 40e6 + 1, 0, 0, 0);
         vm.expectRevert(abi.encodeWithSelector(WelsentEscrow.InvalidAmount.selector, 40e6));
-        escrow.refundPayer(terms, address(usd), 40e6 + 1, 0);
+        escrow.refundPayer(terms, address(usd), 40e6 + 1, 0, 0);
         vm.stopPrank();
         vm.warp(escrow.noticeReadyAt(terms, bucket));
         escrow.releaseNoticed(terms, address(usd), bucket);
@@ -756,11 +757,11 @@ contract WelsentEscrowRefundTest is EscrowFixture {
 
     function refund(Terms memory terms, address to, uint256 amount, RefundProof memory proof) internal {
         vm.prank(operator);
-        escrow.refundSigned(terms, address(usd), to, amount, REFUND_ID, until, proof);
+        escrow.refundSigned(terms, address(usd), to, amount, 0, REFUND_ID, until, proof);
     }
 
     function digestOf(Terms memory terms, address to, uint256 amount) internal view returns (bytes32) {
-        return escrow.refundDigest(escrow.receiverOf(terms), address(usd), to, amount, REFUND_ID, until);
+        return escrow.refundDigest(escrow.receiverOf(terms), address(usd), to, amount, 0, REFUND_ID, until);
     }
 
     function test_theMerchantsKeyRefundsOnceToTheSignedAddress() public {
@@ -768,14 +769,148 @@ contract WelsentEscrowRefundTest is EscrowFixture {
         address receiver = fund(terms, 100e6);
         RefundProof memory proof = byKey(merchantKey, digestOf(terms, buyer, 20e6), WINDOW);
         vm.expectRevert(WelsentEscrow.OnlyOperator.selector);
-        escrow.refundSigned(terms, address(usd), buyer, 20e6, REFUND_ID, until, proof);
+        escrow.refundSigned(terms, address(usd), buyer, 20e6, 0, REFUND_ID, until, proof);
         vm.expectEmit(address(escrow));
-        emit WelsentEscrow.Refunded(receiver, terms.index, address(usd), 1, buyer, 20e6, REFUND_ID);
+        emit WelsentEscrow.Refunded(receiver, terms.index, address(usd), 1, buyer, 20e6, 0, REFUND_ID);
         refund(terms, buyer, 20e6, proof);
         assertEq(usd.balanceOf(buyer), 20e6);
         assertEq(usd.balanceOf(treasury), 0);
         vm.expectRevert(WelsentEscrow.RefundAlreadyUsed.selector);
         refund(terms, buyer, 20e6, proof);
+    }
+
+    // ── The network fee of a refund ────────────────────────────────────────────────────────────────────────────────
+
+    function signedWithGas(Terms memory terms, address token, uint256 amount, uint256 gas) internal returns (RefundProof memory) {
+        return byKey(merchantKey, escrow.refundDigest(escrow.receiverOf(terms), token, buyer, amount, gas, REFUND_ID, until), WINDOW);
+    }
+
+    function refundWithGas(Terms memory terms, address token, uint256 amount, uint256 gas, RefundProof memory proof) internal {
+        vm.prank(operator);
+        escrow.refundSigned(terms, token, buyer, amount, gas, REFUND_ID, until, proof);
+    }
+
+    function test_theNetworkFeeComesOutOfTheRefundedPayment() public {
+        Terms memory terms = batch(1);
+        address receiver = fund(terms, 150e6);
+        RefundProof memory proof = signedWithGas(terms, address(usd), 100e6, 2.8e6);
+        vm.expectEmit(address(escrow));
+        emit WelsentEscrow.Refunded(receiver, terms.index, address(usd), 1, buyer, 97.2e6, 2.8e6, REFUND_ID);
+        refundWithGas(terms, address(usd), 100e6, 2.8e6, proof);
+        assertEq(usd.balanceOf(buyer), 97.2e6);
+        assertEq(usd.balanceOf(treasury), 2.8e6);
+        assertEq(usd.balanceOf(platform), 0);
+        assertEq(available(receiver, address(usd)), 50e6);
+        vm.expectRevert(WelsentEscrow.RefundAlreadyUsed.selector);
+        refundWithGas(terms, address(usd), 100e6, 2.8e6, proof);
+    }
+
+    function test_theOperatorCannotChangeTheSignedNetworkFee() public {
+        Terms memory terms = batch(1);
+        fund(terms, 100e6);
+        RefundProof memory proof = signedWithGas(terms, address(usd), 100e6, 1e6);
+        vm.expectRevert(WelsentEscrow.InvalidRefundSignature.selector);
+        refundWithGas(terms, address(usd), 100e6, 1e6 + 1, proof);
+        vm.expectRevert(WelsentEscrow.InvalidRefundSignature.selector);
+        refundWithGas(terms, address(usd), 100e6, 0, proof);
+        refundWithGas(terms, address(usd), 100e6, 1e6, proof);
+    }
+
+    function test_theNetworkFeeHasTwoCapsEvenWhenSigned() public {
+        Terms memory terms = batch(1);
+        fund(terms, 200e6);
+        RefundProof memory proof = signedWithGas(terms, address(usd), 100e6, 3e6 + 1);
+        vm.expectRevert(WelsentEscrow.RefundGasAboveCap.selector);
+        refundWithGas(terms, address(usd), 100e6, 3e6 + 1, proof);
+        proof = signedWithGas(terms, address(usd), 10e6, 2e6 + 1);
+        vm.expectRevert(WelsentEscrow.RefundGasAboveCap.selector);
+        refundWithGas(terms, address(usd), 10e6, 2e6 + 1, proof);
+        refundWithGas(terms, address(usd), 10e6, 2e6, signedWithGas(terms, address(usd), 10e6, 2e6));
+        refundWithGas(terms, address(usd), 100e6, 3e6, signedWithGas(terms, address(usd), 100e6, 3e6));
+        assertEq(usd.balanceOf(buyer), 105e6);
+        assertEq(usd.balanceOf(treasury), 5e6);
+    }
+
+    function test_theBoundPayersRefundHasTheSameCaps() public {
+        Terms memory terms = bound();
+        address receiver = fund(terms, 110e6);
+        vm.startPrank(operator);
+        vm.expectRevert(WelsentEscrow.RefundGasAboveCap.selector);
+        escrow.refundPayer(terms, address(usd), 100e6, 3e6 + 1, 0);
+        vm.expectRevert(WelsentEscrow.RefundGasAboveCap.selector);
+        escrow.refundPayer(terms, address(usd), 10e6, 2e6 + 1, 0);
+        escrow.refundPayer(terms, address(usd), 100e6, 3e6, 0);
+        escrow.refundPayer(terms, address(usd), 10e6, 2e6, 1);
+        vm.stopPrank();
+        assertEq(usd.balanceOf(payer), 105e6);
+        assertEq(usd.balanceOf(treasury), 5e6);
+        assertEq(usd.balanceOf(receiver), 0);
+    }
+
+    function test_termsMayAllowNoNetworkFee() public {
+        Terms memory terms = bound();
+        terms.template.maxGasPerRefund = 0;
+        fund(terms, 100e6);
+        vm.startPrank(operator);
+        vm.expectRevert(WelsentEscrow.RefundGasAboveCap.selector);
+        escrow.refundPayer(terms, address(usd), 100e6, 1, 0);
+        escrow.refundPayer(terms, address(usd), 100e6, 0, 0);
+        vm.stopPrank();
+        assertEq(usd.balanceOf(payer), 100e6);
+    }
+
+    function test_noNetworkFeeInAnotherToken() public {
+        Terms memory terms = bound();
+        other.mint(escrow.receiverOf(terms), 100e6);
+        vm.startPrank(operator);
+        vm.expectRevert(WelsentEscrow.FeeInOtherToken.selector);
+        escrow.refundPayer(terms, address(other), 100e6, 1, 0);
+        escrow.refundPayer(terms, address(other), 100e6, 0, 0);
+        vm.stopPrank();
+        assertEq(other.balanceOf(payer), 100e6);
+    }
+
+    function test_aBlockedTreasuryDoesNotStopARefundButABlockedPayerDoes() public {
+        Terms memory terms = bound();
+        address receiver = fund(terms, 100e6);
+        usd.setBlocked(payer, true);
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(WelsentEscrow.TransferRefused.selector, payer));
+        escrow.refundPayer(terms, address(usd), 100e6, 1e6, 0);
+        assertEq(usd.balanceOf(treasury), 0);
+        usd.setBlocked(payer, false);
+        usd.setBlocked(treasury, true);
+        vm.prank(operator);
+        escrow.refundPayer(terms, address(usd), 100e6, 1e6, 0);
+        assertEq(usd.balanceOf(payer), 99e6);
+        assertEq(escrow.owedTo(receiver, address(usd), treasury), 1e6);
+        usd.setBlocked(treasury, false);
+        escrow.payOwed(receiver, address(usd), treasury);
+        assertEq(usd.balanceOf(treasury), 1e6);
+    }
+
+    function test_theNativeCoinPaysItsNetworkFeeToo() public {
+        Terms memory terms = bound();
+        terms.template.token = address(0);
+        vm.deal(escrow.receiverOf(terms), 1e8);
+        vm.prank(operator);
+        escrow.refundPayer(terms, address(0), 1e8, 3e6, 0);
+        assertEq(payer.balance, 0.97e8);
+        assertEq(treasury.balance, 3e6);
+    }
+
+    function testFuzz_refundSplit(uint96 amount, uint96 gas, uint128 cap) public {
+        Terms memory terms = bound();
+        amount = uint96(bound(amount, 1, type(uint96).max));
+        terms.template.maxGasPerRefund = cap;
+        address receiver = fund(terms, amount);
+        bool allowed = gas <= cap && uint256(gas) * 10_000 <= uint256(amount) * 2_000;
+        vm.prank(operator);
+        if (!allowed) vm.expectRevert(WelsentEscrow.RefundGasAboveCap.selector);
+        escrow.refundPayer(terms, address(usd), amount, gas, 0);
+        assertEq(usd.balanceOf(payer), allowed ? amount - gas : 0);
+        assertEq(usd.balanceOf(treasury), allowed ? gas : 0);
+        assertEq(usd.balanceOf(receiver), allowed ? 0 : amount);
     }
 
     function test_aRefundSignatureFitsNothingElse() public {
@@ -792,11 +927,11 @@ contract WelsentEscrowRefundTest is EscrowFixture {
         refund(batch(2), buyer, 20e6, proof);
         vm.startPrank(operator);
         vm.expectRevert(wrong);
-        escrow.refundSigned(terms, address(other), buyer, 20e6, REFUND_ID, until, proof);
+        escrow.refundSigned(terms, address(other), buyer, 20e6, 0, REFUND_ID, until, proof);
         vm.expectRevert(wrong);
-        escrow.refundSigned(terms, address(usd), buyer, 20e6, REFUND_ID, until + 1, proof);
+        escrow.refundSigned(terms, address(usd), buyer, 20e6, 0, REFUND_ID, until + 1, proof);
         vm.expectRevert(wrong);
-        escrow.refundSigned(terms, address(usd), buyer, 20e6, bytes32(0), until, proof);
+        escrow.refundSigned(terms, address(usd), buyer, 20e6, 0, bytes32(0), until, proof);
         vm.stopPrank();
         vm.chainId(999);
         vm.expectRevert(wrong);
@@ -1326,15 +1461,17 @@ contract WelsentEscrowAccountingTest is EscrowFixture {
                     escrow.release(terms, token, amount, amount / 100, amount / 5 > 5e6 ? 5e6 : amount / 5, seq);
                 }
             } else if (kind < 55) {
-                if (free > 0) refundByMerchant(terms, receiver, amount, bytes32(seed));
+                if (free > 0) refundByMerchant(terms, receiver, amount, amount / 5 > 3e6 ? 3e6 : amount / 5, bytes32(seed));
             } else if (kind < 61) {
                 if (free > 0) freeze(terms, token, amount);
             } else if (kind < 65) {
                 if (frozen > 0) releaseFrozen(terms, token, 1 + (seed >> 16) % frozen);
             } else if (kind < 70) {
                 usd.setBlocked(platform, (seed >> 99) % 2 == 0);
+                usd.setBlocked(treasury, (seed >> 100) % 2 == 0);
             } else if (kind < 73) {
                 if (escrow.owedTo(receiver, token, platform) > 0 && !usd.blocked(platform)) escrow.payOwed(receiver, token, platform);
+                if (escrow.owedTo(receiver, token, treasury) > 0 && !usd.blocked(treasury)) escrow.payOwed(receiver, token, treasury);
             } else if (kind < 88) {
                 vm.warp(block.timestamp + (seed >> 32) % 3 days);
             } else if (buckets.length > 0) {
@@ -1352,13 +1489,13 @@ contract WelsentEscrowAccountingTest is EscrowFixture {
         }
     }
 
-    function refundByMerchant(Terms memory terms, address receiver, uint256 amount, bytes32 id) internal {
+    function refundByMerchant(Terms memory terms, address receiver, uint256 amount, uint256 gas, bytes32 id) internal {
         uint48 until = uint48(block.timestamp + 1);
         WelsentQuorumAdmins.AdminKey memory k = key(merchantKey);
         RefundProof memory proof;
-        proof.signer = KeySignature(1, abi.encode(k.x, k.y), abi.encode(assertion(merchantKey, escrow.refundDigest(receiver, address(usd), buyer, amount, id, until), WINDOW)));
+        proof.signer = KeySignature(1, abi.encode(k.x, k.y), abi.encode(assertion(merchantKey, escrow.refundDigest(receiver, address(usd), buyer, amount, gas, id, until), WINDOW)));
         vm.prank(operator);
-        escrow.refundSigned(terms, address(usd), buyer, amount, id, until, proof);
+        escrow.refundSigned(terms, address(usd), buyer, amount, gas, id, until, proof);
     }
 
     function check(address receiver, address token) internal view {

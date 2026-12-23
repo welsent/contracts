@@ -29,6 +29,8 @@ struct Template {
     uint16 platformBps;
     /// Cap of the gas surcharge of one release, in token units.
     uint128 maxGasPerRelease;
+    /// Cap of the network fee kept from one refund, in token units.
+    uint128 maxGasPerRefund;
     /// Seconds from a notice to the release by anyone.
     uint32 holdPeriod;
     /// 0; a later version may put the hash of an extension here.
@@ -97,8 +99,8 @@ contract WelsentEscrowReceiver {
 /// exchange. It leaves the receiver only
 ///  - by `release` — Welsent's operator, after AML: the platform's share, Welsent's fee and gas surcharge within the caps
 ///    of the terms, the rest to the merchant;
-///  - by `refundPayer` — the operator, to the payer bound in the terms;
-///  - by `refundSigned` — to an address and for an amount the merchant's key signed, sent by the operator;
+///  - by `refundPayer` — the operator, to the payer bound in the terms, less the network fee within the caps of the terms;
+///  - by `refundSigned` — to an address, for an amount and less a network fee the merchant's key signed, sent by the operator;
 ///  - by `releaseNoticed` — anyone, `holdPeriod` after a notice (`giveNotice`, also anyone), as much as had arrived by then;
 ///  - by `releaseFrozen` — the admins, what they froze, only to the merchant.
 /// No key of Welsent chooses another destination. The contract cannot know when money arrived nor which payment is which,
@@ -120,6 +122,7 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
     error AmountTooLarge();
     error FeeAboveCap();
     error GasSurchargeAboveCap();
+    error RefundGasAboveCap();
     error FeeInOtherToken();
     error TransferRefused(address to);
     error NotEnoughGas();
@@ -149,8 +152,11 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
         address indexed receiver, bytes32 indexed index, address token, uint256 seq,
         uint256 toMerchant, uint256 toPlatform, uint256 welsentFee, uint256 gasSurcharge, bool byNotice
     );
-    /// `refundId` is 0 for a refund to the bound payer.
-    event Refunded(address indexed receiver, bytes32 indexed index, address token, uint256 seq, address to, uint256 amount, bytes32 refundId);
+    /// `toPayer` + `gas` left the receiver; `gas` — the network fee, to the treasury. `refundId` is 0 for the bound payer.
+    event Refunded(
+        address indexed receiver, bytes32 indexed index, address token, uint256 seq,
+        address to, uint256 toPayer, uint256 gas, bytes32 refundId
+    );
     event NoticeGiven(address indexed receiver, bytes32 indexed index, address token, uint256 bucket, uint256 amount, uint256 readyAt, address by);
     event Owed(address indexed receiver, address token, address indexed recipient, uint256 amount);
     event OwedPaid(address indexed receiver, address token, address indexed recipient, uint256 amount);
@@ -165,7 +171,8 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
     uint256 internal constant BPS = 10_000;
     uint256 public constant MAX_WELSENT_BPS = 200;
     uint256 public constant MAX_PLATFORM_BPS = 5_000;
-    /// The gas surcharge is at most this share of the released amount, besides `maxGasPerRelease`.
+    /// The gas surcharge is at most this share of the released amount, besides `maxGasPerRelease`; the network fee of a
+    /// refund — of the refunded amount, besides `maxGasPerRefund`.
     uint256 public constant MAX_GAS_BPS = 2_000;
     uint256 public constant MAX_HOLD = 7 days;
     uint256 public constant MAX_CERTIFICATE = 365 days;
@@ -173,7 +180,7 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
     uint256 public constant UPGRADE_WINDOW = 7 days;
     uint8 public constant SCHEME_P256 = 1;
     bytes32 public constant ADMIN_DOMAIN = keccak256("WelsentEscrowAdmin.v1");
-    bytes32 public constant REFUND_TYPE = keccak256("Welsent.EscrowRefund.v1");
+    bytes32 public constant REFUND_TYPE = keccak256("Welsent.EscrowRefund.v2");
     bytes32 public constant CERTIFICATE_TYPE = keccak256("Welsent.EscrowDelegate.v1");
     /// keccak256("eip1967.proxy.implementation") - 1
     bytes32 internal constant IMPLEMENTATION_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
@@ -206,6 +213,15 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
         uint256 welsentFee;
         uint256 gasSurcharge;
         bool byNotice;
+    }
+
+    struct Refund {
+        address receiver;
+        address token;
+        address to;
+        uint256 amount;
+        uint256 gas;
+        bytes32 id;
     }
 
     /// What receivers are clones of. Set once: no upgrade may change it, every receiver address depends on it.
@@ -387,7 +403,7 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
     }
 
     /// Anyone, once the notice of `bucket` is due: what had arrived by then and has not left. To the bound payer whole,
-    /// otherwise the usual shares with Welsent's fee at its cap and no gas surcharge.
+    /// (the caller pays the network), otherwise the usual shares with Welsent's fee at its cap and no gas surcharge.
     function releaseNoticed(Terms calldata terms, address token, uint256 bucket) external nonReentrant {
         address receiver = receiverOf(terms);
         Account storage account = accounts[receiver][token];
@@ -401,7 +417,7 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
         uint256 available = _free(account, receiver, token);
         if (amount > available) amount = available;
         uint256 seq = _take(receiver, token, amount);
-        if (terms.refundTo != address(0)) return _refund(terms, receiver, token, terms.refundTo, amount, seq, 0);
+        if (terms.refundTo != address(0)) return _refund(terms, Refund(receiver, token, terms.refundTo, amount, 0, 0), seq);
         _split(terms, Split(receiver, token, amount, _welsentCap(terms, token, amount), 0, true), seq);
     }
 
@@ -454,21 +470,23 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
 
     // ── Refunds ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-    /// The operator returns money to the payer bound in the terms. No fee.
-    function refundPayer(Terms calldata terms, address token, uint256 amount, uint256 seq) external onlyOperator nonReentrant {
+    /// The operator returns `amount` to the payer bound in the terms, less `gas` — the network fee, to the treasury. No
+    /// fee of Welsent's or the platform's.
+    function refundPayer(Terms calldata terms, address token, uint256 amount, uint256 gas, uint256 seq) external onlyOperator nonReentrant {
         if (terms.refundTo == address(0)) revert NoBoundPayer();
         address receiver = receiverOf(terms);
         _checkSequence(receiver, token, seq);
-        _refund(terms, receiver, token, terms.refundTo, amount, _take(receiver, token, amount), 0);
+        _refund(terms, Refund(receiver, token, terms.refundTo, amount, gas, 0), _take(receiver, token, amount));
     }
 
-    /// The operator sends a refund whose address and amount the merchant signed. The signature alone is not enough, so
+    /// The operator sends a refund whose address, amount and network fee the merchant signed. The signature alone is not enough, so
     /// that a merchant cannot take unscreened money as a "refund", nor a thief with a replaced key empty old receivers.
     function refundSigned(
         Terms calldata terms,
         address token,
         address to,
         uint256 amount,
+        uint256 gas,
         bytes32 refundId,
         uint48 validUntil,
         RefundProof calldata proof
@@ -476,20 +494,20 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
         address receiver = receiverOf(terms);
         if (!_refundable(terms.template, to) || to == receiver || (terms.refundTo != address(0) && to != terms.refundTo)) revert InvalidRefundAddress();
         if (block.timestamp > validUntil) revert RefundExpired();
-        bytes32 digest = refundDigest(receiver, token, to, amount, refundId, validUntil);
+        bytes32 digest = refundDigest(receiver, token, to, amount, gas, refundId, validUntil);
         if (refundUsed[digest]) revert RefundAlreadyUsed();
         refundUsed[digest] = true;
         _checkProof(terms.template, digest, proof);
-        _refund(terms, receiver, token, to, amount, _take(receiver, token, amount), refundId);
+        _refund(terms, Refund(receiver, token, to, amount, gas, refundId), _take(receiver, token, amount));
     }
 
-    /// What the merchant's key signs to refund.
-    function refundDigest(address receiver, address token, address to, uint256 amount, bytes32 refundId, uint48 validUntil)
+    /// What the merchant's key signs to refund: `to` gets `amount - gas`.
+    function refundDigest(address receiver, address token, address to, uint256 amount, uint256 gas, bytes32 refundId, uint48 validUntil)
         public
         view
         returns (bytes32)
     {
-        return keccak256(abi.encode(REFUND_TYPE, block.chainid, address(this), receiver, token, to, amount, refundId, validUntil));
+        return keccak256(abi.encode(REFUND_TYPE, block.chainid, address(this), receiver, token, to, amount, gas, refundId, validUntil));
     }
 
     /// What the authority signs once so that another key (`keyHash`, as `authority` is computed) signs refunds.
@@ -497,10 +515,18 @@ contract WelsentEscrow is WelsentQuorumAdmins, ReentrancyGuard {
         return keccak256(abi.encode(CERTIFICATE_TYPE, block.chainid, address(this), templateHash_, keyHash_, validUntil));
     }
 
-    function _refund(Terms calldata terms, address receiver, address token, address to, uint256 amount, uint256 seq, bytes32 refundId) private {
-        _deploy(terms, receiver);
-        if (!_send(receiver, token, to, amount)) revert TransferRefused(to);
-        emit Refunded(receiver, terms.index, token, seq, to, amount, refundId);
+    /// The payer must be paid; a treasury that cannot be is owed the network fee and does not stop the refund.
+    function _refund(Terms calldata terms, Refund memory r, uint256 seq) private {
+        if (r.token != terms.template.token) {
+            if (r.gas != 0) revert FeeInOtherToken();
+        } else if (r.gas > terms.template.maxGasPerRefund || r.gas > r.amount * MAX_GAS_BPS / BPS) {
+            revert RefundGasAboveCap();
+        }
+        _deploy(terms, r.receiver);
+        uint256 toPayer = r.amount - r.gas;
+        if (!_send(r.receiver, r.token, r.to, toPayer)) revert TransferRefused(r.to);
+        _sendOrOwe(r.receiver, r.token, terms.template.treasury, r.gas);
+        emit Refunded(r.receiver, terms.index, r.token, seq, r.to, toPayer, r.gas, r.id);
     }
 
     function _checkProof(Template calldata t, bytes32 digest, RefundProof calldata proof) private view {

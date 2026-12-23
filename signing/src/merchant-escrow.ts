@@ -36,6 +36,8 @@ export interface EscrowTemplate {
   platform: Hex;
   platformBps: number;
   maxGasPerRelease: bigint;
+  /** Cap of the network fee kept from one refund. */
+  maxGasPerRefund: bigint;
   holdPeriod: number;
 }
 
@@ -100,8 +102,8 @@ export function termsArg(terms: EscrowTerms) {
 
 export function templateHash(t: EscrowTemplate): Hex {
   return keccak256(encodeAbiParameters(
-    parseAbiParameters('uint8, uint8, address, address, bytes32, address, uint16, address, uint16, uint128, uint32, bytes32'),
-    [1, t.mode, t.token, t.merchant, t.authority, t.treasury, t.welsentBps, t.platform, t.platformBps, t.maxGasPerRelease, t.holdPeriod, ZERO_BYTES32],
+    parseAbiParameters('uint8, uint8, address, address, bytes32, address, uint16, address, uint16, uint128, uint128, uint32, bytes32'),
+    [1, t.mode, t.token, t.merchant, t.authority, t.treasury, t.welsentBps, t.platform, t.platformBps, t.maxGasPerRelease, t.maxGasPerRefund, t.holdPeriod, ZERO_BYTES32],
   ));
 }
 
@@ -155,6 +157,19 @@ export function releaseParts(t: Shares, amount: bigint, welsentFee: bigint, gasS
   return { toMerchant: amount - toPlatform - welsentFee - gasSurcharge, toPlatform, toTreasury: welsentFee + gasSurcharge };
 }
 
+/** The most a refund of `amount` of the terms' token may leave for the network fee; of another token — nothing. */
+export function refundGasCap(t: Pick<EscrowTemplate, 'maxGasPerRefund'>, amount: bigint): bigint {
+  const share = (amount * BigInt(MAX_GAS_BPS)) / BPS;
+  return share < t.maxGasPerRefund ? share : t.maxGasPerRefund;
+}
+
+/** Who gets what of a refund of the terms' token. Throws above the cap. */
+export function refundParts(t: Pick<EscrowTemplate, 'maxGasPerRefund'>, amount: bigint, gas: bigint) {
+  if (amount <= 0n || gas < 0n) throw new Error('A refund is of a positive amount');
+  if (gas > refundGasCap(t, amount)) throw new Error('The network fee of the refund is above its cap');
+  return { toPayer: amount - gas, toTreasury: gas };
+}
+
 /** The number of the notice given at `at` (unix seconds). */
 export const noticeBucket = (at: number, environment: EscrowEnvironment) => Math.floor(at / ESCROW_TIMES[environment].bucket);
 /** When anyone may release by the notice of `bucket`. */
@@ -172,7 +187,7 @@ export function authorityHash(key: P256Key): Hex {
 
 const TEMPLATE_TYPE = keccak256(toHex('Welsent.EscrowTemplate.v1'));
 const TEMPLATES_TYPE = keccak256(toHex('Welsent.EscrowTemplates.v1'));
-export const REFUND_TYPE = keccak256(toHex('Welsent.EscrowRefund.v1'));
+export const REFUND_TYPE = keccak256(toHex('Welsent.EscrowRefund.v2'));
 export const CERTIFICATE_TYPE = keccak256(toHex('Welsent.EscrowDelegate.v1'));
 
 /** A template on one network. `templateHash` — on TON the hash of the template's cell. */
@@ -213,15 +228,15 @@ export function verifyTemplateSignature(input: {
   return verifyAssertion({ challenge: challengeOfRoot(root), key: signature.key, webAuthn: signature.webAuthn, origins: input.origins });
 }
 
-/** A refund of `amount` to `to`; `token` zero — the native coin or TON. `refundId` is never reused. */
+/** A refund: `amount` leaves the receiver, `to` gets it less `gas` — the network fee, to the treasury; `token` zero — the native coin or TON. `refundId` is never reused. */
 export interface RefundInput {
-  chainId: number; escrow: Hex; receiver: Hex; token: Hex; to: Hex; amount: bigint; refundId: Hex; validUntil: number;
+  chainId: number; escrow: Hex; receiver: Hex; token: Hex; to: Hex; amount: bigint; gas: bigint; refundId: Hex; validUntil: number;
 }
 
 export function refundDigest(input: RefundInput): Hex {
   return keccak256(encodeAbiParameters(
-    parseAbiParameters('bytes32, uint256, bytes32, bytes32, bytes32, bytes32, uint256, bytes32, uint48'),
-    [REFUND_TYPE, BigInt(input.chainId), word(input.escrow), word(input.receiver), word(input.token), word(input.to), input.amount, input.refundId, input.validUntil],
+    parseAbiParameters('bytes32, uint256, bytes32, bytes32, bytes32, bytes32, uint256, uint256, bytes32, uint48'),
+    [REFUND_TYPE, BigInt(input.chainId), word(input.escrow), word(input.receiver), word(input.token), word(input.to), input.amount, input.gas, input.refundId, input.validUntil],
   ));
 }
 
@@ -262,7 +277,7 @@ export function verifyRefundSignature(input: {
 const WEBAUTHN = 'struct WebAuthnAuth { bytes authenticatorData; string clientDataJSON; uint256 challengeIndex; uint256 typeIndex; bytes32 r; bytes32 s; }';
 
 export const merchantEscrowAbi = parseAbi([
-  'struct Template { uint8 version; uint8 mode; address token; address merchant; bytes32 authority; address treasury; uint16 welsentBps; address platform; uint16 platformBps; uint128 maxGasPerRelease; uint32 holdPeriod; bytes32 ext; }',
+  'struct Template { uint8 version; uint8 mode; address token; address merchant; bytes32 authority; address treasury; uint16 welsentBps; address platform; uint16 platformBps; uint128 maxGasPerRelease; uint128 maxGasPerRefund; uint32 holdPeriod; bytes32 ext; }',
   'struct Terms { Template template; bytes32 index; address refundTo; }',
   'struct KeySignature { uint8 scheme; bytes key; bytes signature; }',
   'struct RefundProof { KeySignature signer; uint48 certifiedUntil; KeySignature authority; }',
@@ -273,8 +288,8 @@ export const merchantEscrowAbi = parseAbi([
   'function giveNotice(Terms terms, address token) returns (uint256 bucket)',
   'function releaseNoticed(Terms terms, address token, uint256 bucket)',
   'function payOwed(address receiver, address token, address recipient)',
-  'function refundPayer(Terms terms, address token, uint256 amount, uint256 seq)',
-  'function refundSigned(Terms terms, address token, address to, uint256 amount, bytes32 refundId, uint48 validUntil, RefundProof proof)',
+  'function refundPayer(Terms terms, address token, uint256 amount, uint256 gas, uint256 seq)',
+  'function refundSigned(Terms terms, address token, address to, uint256 amount, uint256 gas, bytes32 refundId, uint48 validUntil, RefundProof proof)',
   'function freeze(Terms terms, address token, uint256 amount, bytes32 reasonHash, AdminSignature[] signatures)',
   'function releaseFrozen(Terms terms, address token, uint256 amount, bytes32 reasonHash, AdminSignature[] signatures)',
   'function setOperator(address operator, AdminSignature[] signatures)',
@@ -313,7 +328,7 @@ export const merchantEscrowAbi = parseAbi([
   'function pendingMigrationHash() view returns (bytes32)',
   'function upgradeReadyAt() view returns (uint256)',
   'event Released(address indexed receiver, bytes32 indexed index, address token, uint256 seq, uint256 toMerchant, uint256 toPlatform, uint256 welsentFee, uint256 gasSurcharge, bool byNotice)',
-  'event Refunded(address indexed receiver, bytes32 indexed index, address token, uint256 seq, address to, uint256 amount, bytes32 refundId)',
+  'event Refunded(address indexed receiver, bytes32 indexed index, address token, uint256 seq, address to, uint256 toPayer, uint256 gas, bytes32 refundId)',
   'event NoticeGiven(address indexed receiver, bytes32 indexed index, address token, uint256 bucket, uint256 amount, uint256 readyAt, address by)',
   'event Owed(address indexed receiver, address token, address indexed recipient, uint256 amount)',
   'event OwedPaid(address indexed receiver, address token, address indexed recipient, uint256 amount)',
@@ -335,7 +350,7 @@ export const merchantEscrowAbi = parseAbi([
   'event AdminThresholdChanged(uint256 threshold)',
   'error AlreadyInitialized()', 'error InvalidConfig()', 'error InvalidTerms()', 'error InvalidShares()', 'error InvalidHoldPeriod()',
   'error InvalidRefundAddress()', 'error OnlyOperator()', 'error OnlyOwnerOrOperator()', 'error UnexpectedSequence(uint256 seq)',
-  'error InvalidAmount(uint256 available)', 'error AmountTooLarge()', 'error FeeAboveCap()', 'error GasSurchargeAboveCap()',
+  'error InvalidAmount(uint256 available)', 'error AmountTooLarge()', 'error FeeAboveCap()', 'error GasSurchargeAboveCap()', 'error RefundGasAboveCap()',
   'error FeeInOtherToken()', 'error TransferRefused(address to)', 'error NotEnoughGas()', 'error NothingToNotice()',
   'error NoticeNotDue(uint256 readyAt)', 'error NoticeUsedUp()', 'error NothingOwed()', 'error NoBoundPayer()', 'error RefundExpired()',
   'error RefundAlreadyUsed()', 'error NotTheAuthority()', 'error CertificateExpired()', 'error CertificateTooLong()',

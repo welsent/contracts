@@ -112,16 +112,17 @@ contract WelsentEscrowSigningTest is Test {
         address buyer = json.readAddress(".buyer");
         uint48 until = uint48(block.timestamp + 1 hours);
         bytes32 digest = json.readBytes32(".refundDigest");
-        assertEq(escrow.refundDigest(receiver, address(usd), buyer, 30e6, keccak256("welsent test word: refund 1"), until), digest);
+        assertEq(escrow.refundDigest(receiver, address(usd), buyer, 30e6, 2.8e6, keccak256("welsent test word: refund 1"), until), digest);
         assertEq(
             escrow.certificateDigest(escrow.templateHash(terms.template), json.readBytes32(".delegateHash"), uint48(json.readUint(".certifiedUntil"))),
             json.readBytes32(".certificateDigest")
         );
         send(operator, "refundByMerchant");
-        assertEq(usd.balanceOf(buyer), 30e6);
+        assertEq(usd.balanceOf(buyer), 27.2e6);
+        assertEq(usd.balanceOf(terms.template.treasury), vm.parseUint(parts[2]) + 2.8e6);
         assertTrue(escrow.refundUsed(digest));
         send(operator, "refundByServer");
-        assertEq(usd.balanceOf(buyer), 40e6);
+        assertEq(usd.balanceOf(buyer), 37.2e6);
 
         // The admins: 2 of 3, each call with the next nonce; anyone sends.
         send(buyer, "freeze");

@@ -7,7 +7,7 @@ import { base64urlEncode, sha256 } from './encoding.js';
 import { merkleTree, type MandateWebAuthn } from './mandate.js';
 import {
   adminSignaturesArg, authorityHash, certificateDigest, checkTerms, escrowAdminActions, escrowAdminDigest, EscrowTermsError, evmReceiverImplementation,
-  gasSurchargeCap, merchantEscrowAbi, noticeBucket, noticeReadyAt, receiverAddress, refundDigest, refundProofArg, releaseParts, saltOf, templateHash, templateLeaf,
+  gasSurchargeCap, merchantEscrowAbi, refundGasCap, refundParts, noticeBucket, noticeReadyAt, receiverAddress, refundDigest, refundProofArg, releaseParts, saltOf, templateHash, templateLeaf,
   templatesChallenge, termsArg, verifyRefundSignature, verifyTemplateSignature, welsentFeeCap, ZERO_ADDRESS, ZERO_BYTES32,
   type EscrowDeployment, type EscrowTemplate, type EscrowTerms, type RefundInput,
 } from './merchant-escrow.js';
@@ -44,7 +44,7 @@ const evm: EscrowDeployment = { family: 'EVM', environment: 'MAINNET', escrow, r
 const tron: EscrowDeployment = { ...evm, family: 'TRON' };
 const template: EscrowTemplate = {
   mode: 0, token, merchant: address('merchant'), authority: authorityHash(keyOf('merchant')), treasury: address('treasury'), welsentBps: 100,
-  platform: address('platform'), platformBps: 250, maxGasPerRelease: 5_000_000n, holdPeriod: 604_800,
+  platform: address('platform'), platformBps: 250, maxGasPerRelease: 5_000_000n, maxGasPerRefund: 3_000_000n, holdPeriod: 604_800,
 };
 const batch: EscrowTerms = { template, index: `0x${'00'.repeat(31)}01`, refundTo: ZERO_ADDRESS };
 const bound: EscrowTerms = { template: { ...template, mode: 1 }, index: word('payment'), refundTo: address('payer') };
@@ -58,6 +58,7 @@ function randomTerms(i: number): EscrowTerms {
       mode, token: number('native', 4) === 0 ? ZERO_ADDRESS : address(`${i} token`), merchant: address(`${i} merchant`), authority: number('authority', 5) === 0 ? ZERO_BYTES32 : word(`${i} authority`),
       treasury: address(`${i} treasury`), welsentBps: number('bps', 201), platform: platform ? address(`${i} platform`) : ZERO_ADDRESS,
       platformBps: platform ? 1 + number('platform bps', 5_000) : 0, maxGasPerRelease: i === 0 ? (1n << 128n) - 1n : BigInt(word(`${i} gas`)) >> BigInt(128 + number('gas size', 128)),
+      maxGasPerRefund: i === 1 ? (1n << 128n) - 1n : BigInt(word(`${i} refund gas`)) >> BigInt(128 + number('refund gas size', 128)),
       holdPeriod: 259_200 + number('hold', 345_601),
     },
     index: word(`${i} index`), refundTo: mode === 1 && number('bound', 2) === 0 ? address(`${i} payer`) : ZERO_ADDRESS,
@@ -83,9 +84,9 @@ const receiverOfAbi = getAbiItem({ abi: merchantEscrowAbi, name: 'receiverOf' })
 const encodeTerms = (terms: EscrowTerms) => encodeAbiParameters(receiverOfAbi.inputs, [termsArg(terms)]);
 const receiver = receiverAddress(evm, batch);
 const until = NOW + 3_600;
-const refundBase: RefundInput = { chainId: CHAIN, escrow, receiver, token, to: address('buyer'), amount: 30_000_000n, refundId: word('refund 1'), validUntil: until };
+const refundBase: RefundInput = { chainId: CHAIN, escrow, receiver, token, to: address('buyer'), amount: 30_000_000n, gas: 2_800_000n, refundId: word('refund 1'), validUntil: until };
 const byMerchant = { key: keyOf('merchant'), webAuthn: assertion('merchant', refundDigest(refundBase)) };
-const serverRefund: RefundInput = { ...refundBase, amount: 10_000_000n, refundId: word('refund 2') };
+const serverRefund: RefundInput = { ...refundBase, amount: 10_000_000n, gas: 0n, refundId: word('refund 2') };
 const certifiedUntil = NOW + 300 * 86_400;
 const certificate = { validUntil: certifiedUntil, authority: keyOf('merchant'),
   webAuthn: assertion('merchant', certificateDigest({ chainId: CHAIN, escrow, templateHash: templateHash(template), delegate: keyOf('server'), validUntil: certifiedUntil })) };
@@ -108,8 +109,8 @@ const arg = termsArg(batch);
 const parts = releaseParts(template, 40_000_019n, 400_000n, 123_456n);
 const calls = {
   release: call('release', [arg, token, 40_000_019n, 400_000n, 123_456n, 0n]),
-  refundByMerchant: call('refundSigned', [arg, token, refundBase.to, refundBase.amount, refundBase.refundId, until, refundProofArg(byMerchant)]),
-  refundByServer: call('refundSigned', [arg, token, serverRefund.to, serverRefund.amount, serverRefund.refundId, until, refundProofArg(byServer)]),
+  refundByMerchant: call('refundSigned', [arg, token, refundBase.to, refundBase.amount, refundBase.gas, refundBase.refundId, until, refundProofArg(byMerchant)]),
+  refundByServer: call('refundSigned', [arg, token, serverRefund.to, serverRefund.amount, serverRefund.gas, serverRefund.refundId, until, refundProofArg(byServer)]),
   freeze: call('freeze', [arg, token, 5_000_000n, reason, sign(quorum, escrowAdminActions.freeze(receiver, token, 5_000_000n, reason))]),
   releaseFrozen: call('releaseFrozen', [arg, token, 2_000_000n, reason, sign(quorum, escrowAdminActions.releaseFrozen(receiver, token, 2_000_000n, reason))]),
   setOperator: call('setOperator', [address('operator 2'), sign(quorum, escrowAdminActions.setOperator(address('operator 2')))]),
@@ -175,6 +176,15 @@ describe('the shares', () => {
     expect(gasSurchargeCap(template, 1_000_000_000n)).toBe(5_000_000n);
     expect(gasSurchargeCap(template, 1_000_000n)).toBe(200_000n);
     expect(() => releaseParts(template, 0n, 0n, 0n)).toThrow();
+  });
+
+  it('of a refund are the payer\'s and the network fee, at most 20% and the cap of the terms', () => {
+    expect(refundParts(template, 100_000_000n, 2_800_000n)).toEqual({ toPayer: 97_200_000n, toTreasury: 2_800_000n });
+    expect(refundGasCap(template, 100_000_000n)).toBe(3_000_000n);
+    expect(refundGasCap(template, 10_000_004n)).toBe(2_000_000n);
+    expect(() => refundParts(template, 100_000_000n, 3_000_001n)).toThrow('cap');
+    expect(() => refundParts(template, 10_000_000n, 2_000_001n)).toThrow('cap');
+    expect(() => refundParts(template, 0n, 0n)).toThrow();
   });
 });
 

@@ -689,7 +689,7 @@ window's origins, and cannot be initialized itself.
 ### Terms and receivers
 
 `Template {version = 1, mode, token, merchant, authority, treasury, welsentBps, platform, platformBps, maxGasPerRelease,
-holdPeriod, ext = 0}`, `Terms {template, index, refundTo}`. The receiver is a minimal clone at
+maxGasPerRefund, holdPeriod, ext = 0}`, `Terms {template, index, refundTo}`. The receiver is a minimal clone at
 `keccak256(create2Prefix ‖ escrow ‖ salt ‖ initCodeHash)[12:]`,
 `salt = keccak256(abi.encode(keccak256(abi.encode(template)), index, refundTo))`. `receiverOf` reverts for invalid terms:
 `welsentBps ≤ 200`, `platformBps ≤ 5000` and zero exactly without a platform, `MIN_HOLD ≤ holdPeriod ≤ 7 days`, the
@@ -717,16 +717,17 @@ notice stays, what left meanwhile is not released twice, and nobody can delay so
 | Function | Caller | Rules |
 |---|---|---|
 | `release(terms, token, amount, welsentFee, gasSurcharge, seq)` | operator | `seq` is the stored one; `0 < amount ≤ free`; `welsentFee ≤ welsentBps`; `gasSurcharge ≤ maxGasPerRelease` and ≤ 20% of the amount; the platform gets exactly `platformBps`; the merchant the rest |
-| `refundPayer(terms, token, amount, seq)` | operator | only to `refundTo` |
-| `refundSigned(terms, token, to, amount, refundId, validUntil, proof)` | operator | signed by the template's `authority` in the signing window, or by a key it certified there (≤ 365 days); once; never to a recipient of releases or the receiver itself; bound terms — only to `refundTo` |
-| `giveNotice(terms, token)`, `releaseNoticed(terms, token, bucket)` | anyone | above; to `refundTo` whole when bound, otherwise the usual shares with Welsent's fee at its cap and no surcharge |
+| `refundPayer(terms, token, amount, gas, seq)` | operator | only to `refundTo`, `amount − gas`; `gas` — the network fee, to the treasury: `≤ maxGasPerRefund` and ≤ 20% of the amount |
+| `refundSigned(terms, token, to, amount, gas, refundId, validUntil, proof)` | operator | `gas` as above and part of what is signed; signed by the template's `authority` in the signing window, or by a key it certified there (≤ 365 days); once; never to a recipient of releases or the receiver itself; bound terms — only to `refundTo` |
+| `giveNotice(terms, token)`, `releaseNoticed(terms, token, bucket)` | anyone | above; to `refundTo` whole when bound (the caller pays the network), otherwise the usual shares with Welsent's fee at its cap and no surcharge |
 | `payOwed(receiver, token, recipient)` | anyone | pays a part that could not be delivered |
 | `freeze`, `releaseFrozen(terms, token, amount, reasonHash, signatures)` | anyone, signed by the admins | `≤ free` / `≤ frozen`; released only to the merchant with the usual shares |
 | `setOperator(operator, signatures)` / `disableOperator()` | admins / the owner or the operator | at once |
 | `proposeUpgrade(implementation, codeHash, migrationHash)` | owner | applied by anyone `UPGRADE_DELAY` later, within 7 days (`applyUpgrade`); the owner or the admins cancel |
 
-A token other than `template.token` goes whole, without shares. A platform or treasury that cannot be paid (blocked by the
-token's issuer) is owed its part and does not stop the merchant; a merchant that cannot be paid stops the release. Native
+A token other than `template.token` goes whole, without shares or a refund's `gas`. A platform or treasury that cannot be paid (blocked by the
+token's issuer) is owed its part and does not stop the merchant; a merchant that cannot be paid stops the release, a payer
+that cannot be paid — the refund. Native
 transfers get 100,000 gas. Only for networks whose native coin is not also an ERC-20 token; the deploy script accepts only
 the mainnets checked for that.
 
@@ -737,13 +738,15 @@ the mainnets checked for that.
 - After its first release a receiver has code. A native payment with 2,300 gas (a contract's `transfer`) then reverts and
   stays with the sender; for the native coin use a new `index` after each release.
 - `seq` can be taken by a stranger's due notice before the operator's call, once per such notice; the operator repeats it.
+- A stolen operator key can cut a bound refund into parts and move at most 20% of it, only to the treasury (as with the
+  gas surcharge of releases).
 - Shares are rounded down: a release of a few base units gives the platform nothing. Only the operator chooses the parts.
 - Only plain ERC-20 tokens: a token that calls its recipient lets the platform stop a release.
 - If the issuer destroys a receiver's balance, an earlier notice also covers money that came later.
 
 `authority = keccak256(abi.encode(uint8 scheme, bytes key))`; scheme 1 — P-256, `key = abi.encode(x, y)`. Signed values:
-`keccak256(abi.encode(keccak256("Welsent.EscrowRefund.v1"), chainId, escrow, receiver, token, to, amount, refundId,
-validUntil))` and `keccak256(abi.encode(keccak256("Welsent.EscrowDelegate.v1"), chainId, escrow, templateHash, keyHash,
+`keccak256(abi.encode(keccak256("Welsent.EscrowRefund.v2"), chainId, escrow, receiver, token, to, amount, gas,
+refundId, validUntil))` and `keccak256(abi.encode(keccak256("Welsent.EscrowDelegate.v1"), chainId, escrow, templateHash, keyHash,
 validUntil))`.
 
 **`WelsentQuorumAdmins`** works as `WelsentAdmins` (§10) with these differences. An action needs `adminThreshold` signatures
